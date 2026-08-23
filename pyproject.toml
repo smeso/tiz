@@ -41,14 +41,14 @@ dev = [
     "types-requests>=2.28",
     "argcomplete>=3.0",
     "argparse-manpage>=4.0",
-    "htmlmin==0.1.12",
+    "htmlmin2==0.1.13",
     "rjsmin==1.2.0",
 ]
 completion = [
     "argcomplete>=3.0",
 ]
 minify = [
-    "htmlmin>=0.1.12",
+    "htmlmin2>=0.1.13",
     "rjsmin>=1.2.0",
 ]
 
