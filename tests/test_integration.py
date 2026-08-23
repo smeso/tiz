@@ -9,6 +9,7 @@ communication path for every tool.
 import http.server
 import json
 import os
+import shutil
 import signal
 import socket
 import struct
@@ -773,6 +774,119 @@ class TestGrepCoverage:
             }
         )
         assert result == f"{f}:1:hello123"
+
+
+class TestGrepRgPathIntegration:
+    """Cover the ripgrep command path in _tool_grep (lines 381-388).
+
+    These tests send Grep requests over the Unix socket to a worker that
+    runs with the default PATH, so `rg` is detected by _check_has_rg().
+    The CI images install ripgrep (see the sandbox-coverage job).
+    """
+
+    @staticmethod
+    def _require_rg() -> None:
+        assert shutil.which("rg") is not None, "ripgrep (rg) must be on PATH"
+
+    @staticmethod
+    def _send(sock_path: str, params: dict) -> dict:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(5)
+            sock.connect(sock_path)
+            msg = json.dumps({"name": "Grep", **params}).encode("utf-8") + b"\n"
+            sock.sendall(struct.pack(">I", len(msg)) + msg)
+            length_data = _recv_exact(sock, 4)
+            payload_length = struct.unpack(">I", length_data)[0]
+            data = _recv_exact(sock, payload_length)
+            return json.loads(data.decode("utf-8"))
+        finally:
+            sock.close()
+
+    def test_rg_literal(self, sandbox_server, socket_path_server, tmp_path):
+        self._require_rg()
+        f = tmp_path / "search.txt"
+        f.write_text("hello world\nfoo bar\n", encoding="utf-8")
+        resp = self._send(
+            socket_path_server,
+            {"pattern": "hello", "path": str(tmp_path), "regex": False},
+        )
+        assert resp["error"] is False
+        assert resp["result"] == f"{f}:1:hello world"
+
+    def test_rg_no_matches(self, sandbox_server, socket_path_server, tmp_path):
+        self._require_rg()
+        f = tmp_path / "search.txt"
+        f.write_text("nothing here\n", encoding="utf-8")
+        resp = self._send(
+            socket_path_server,
+            {"pattern": "zzz", "path": str(tmp_path), "regex": False},
+        )
+        assert resp["error"] is False
+        assert resp["result"] == "No matches"
+
+    def test_rg_case_insensitive(self, sandbox_server, socket_path_server, tmp_path):
+        self._require_rg()
+        f = tmp_path / "search.txt"
+        f.write_text("HELLO\nworld\n", encoding="utf-8")
+        resp = self._send(
+            socket_path_server,
+            {
+                "pattern": "hello",
+                "path": str(tmp_path),
+                "regex": False,
+                "case_insensitive": True,
+            },
+        )
+        assert resp["error"] is False
+        assert resp["result"] == f"{f}:1:HELLO"
+
+    def test_rg_glob_filter(self, sandbox_server, socket_path_server, tmp_path):
+        self._require_rg()
+        f = tmp_path / "search.py"
+        f.write_text("hello world\n", encoding="utf-8")
+        (tmp_path / "other.txt").write_text("hello world\n", encoding="utf-8")
+        resp = self._send(
+            socket_path_server,
+            {"pattern": "hello", "path": str(tmp_path), "glob": "*.py"},
+        )
+        assert resp["error"] is False
+        assert resp["result"] == f"{f}:1:hello world"
+
+    def test_rg_glob_filter_no_matches(
+        self, sandbox_server, socket_path_server, tmp_path
+    ):
+        self._require_rg()
+        (tmp_path / "search.py").write_text("hello\n", encoding="utf-8")
+        resp = self._send(
+            socket_path_server,
+            {"pattern": "hello", "path": str(tmp_path), "glob": "*.txt"},
+        )
+        assert resp["error"] is False
+        assert resp["result"] == "No matches"
+
+    def test_rg_regex(self, sandbox_server, socket_path_server, tmp_path):
+        self._require_rg()
+        f = tmp_path / "search.txt"
+        f.write_text("hello123\n", encoding="utf-8")
+        resp = self._send(
+            socket_path_server,
+            {"pattern": r"hello\d+", "path": str(tmp_path), "regex": True},
+        )
+        assert resp["error"] is False
+        assert resp["result"] == f"{f}:1:hello123"
+
+    def test_rg_max_results_limit(self, sandbox_server, socket_path_server, tmp_path):
+        self._require_rg()
+        for i in range(105):
+            (tmp_path / f"file_{i}.txt").write_text("match line\n", encoding="utf-8")
+        resp = self._send(
+            socket_path_server,
+            {"pattern": "match line", "path": str(tmp_path), "max_results": 10},
+        )
+        assert resp["error"] is False
+        lines = resp["result"].split("\n")
+        assert len(lines) == 10
 
 
 class TestInsertFileCoverage:
