@@ -43,6 +43,17 @@ OPENROUTER_CATEGORIES = (
 )
 
 
+PROMPT_TOO_LONG_MARKERS = (
+    "prompt is too long",
+    "prompt too long",
+    "input is too long",
+    "context length",
+    "maximum context",
+    "exceeds the available context size",
+)
+"""Response body fragments that identify an oversized prompt error."""
+
+
 def _log_http_error_body(exc: requests.exceptions.HTTPError) -> None:
     """Log the response body of an HTTP error at DEBUG level."""
     if exc.response is not None:
@@ -51,6 +62,20 @@ def _log_http_error_body(exc: requests.exceptions.HTTPError) -> None:
             exc.response.status_code,
             exc.response.text,
         )
+
+
+def is_prompt_too_long_error(exc: Exception) -> bool:
+    """Return True if *exc* is an HTTP 400 caused by an oversized prompt.
+
+    Backends word this error differently, so known fragments are matched
+    case-insensitively against the response body.
+    """
+    if not isinstance(exc, requests.exceptions.HTTPError) or exc.response is None:
+        return False
+    if exc.response.status_code != 400:
+        return False
+    body = (exc.response.text or "").lower()
+    return any(marker in body for marker in PROMPT_TOO_LONG_MARKERS)
 
 
 def validate_host(host: str) -> str:

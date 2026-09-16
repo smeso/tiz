@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 
 from tiz.audio_inference_clients import AudioInferenceClient
 from tiz.chat import Chat
@@ -2362,6 +2363,163 @@ def test_send_compression_max_attempts_guard():
         chat.append("assistant", f"resp{i}")
     result = chat.send()
     assert result["choices"][0]["message"]["content"] == "summary"
+
+
+# ===========================================================================
+# send overflow recovery tests
+# ===========================================================================
+
+
+def _prompt_too_long_error(
+    status_code: int = 400,
+    message: str = "prompt is too long: 210000 tokens > 200000 maximum",
+) -> requests.exceptions.HTTPError:
+    response = requests.Response()
+    response.status_code = status_code
+    response._content = json.dumps(
+        {
+            "type": "error",
+            "error": {"type": "invalid_request_error", "message": message},
+        }
+    ).encode()
+    return requests.exceptions.HTTPError(response=response)
+
+
+class OverflowClient:
+    """Client rejecting the prompt as too long, shrinking on compression."""
+
+    def __init__(
+        self,
+        token_step: int = 5,
+        overflow_attempts: int = 1,
+        status_code: int = 400,
+        message: str = "prompt is too long: 210000 tokens > 200000 maximum",
+    ) -> None:
+        self.token_step = token_step
+        self.overflow_attempts = overflow_attempts
+        self.error = _prompt_too_long_error(status_code, message)
+        self.main_tokens = 10
+        self.main_calls = 0
+        self.compressions = 0
+
+    @staticmethod
+    def _is_summarizer(messages) -> bool:
+        return any("summarizer" in (m.get("content") or "") for m in messages)
+
+    def get_context_size(self) -> int:
+        return 1000
+
+    def count_tokens(self, messages):
+        if self._is_summarizer(messages):
+            return 10
+        return self.main_tokens
+
+    def input_modes(self) -> list[str]:
+        return ["text"]
+
+    @property
+    def preserve_thinking(self) -> bool:
+        return False
+
+    def chat(
+        self,
+        messages,
+        sampling_params=None,  # noqa: ARG002
+        update_callback=None,  # noqa: ARG002
+        stream=False,  # noqa: ARG002
+        timeout=None,  # noqa: ARG002
+    ):
+        if self._is_summarizer(messages):
+            self.compressions += 1
+            self.main_tokens = max(1, self.main_tokens - self.token_step)
+            return {
+                "choices": [{"message": {"role": "assistant", "content": "summary"}}],
+                "usage": {
+                    "prompt_tokens": 40,
+                    "completion_tokens": 8,
+                    "cost": 0.01,
+                },
+                "timings": {"prompt_time": 0.5, "completion_time": 0.3},
+            }
+        self.main_calls += 1
+        if self.main_calls <= self.overflow_attempts:
+            raise self.error
+        return {"choices": [{"message": {"role": "assistant", "content": "final"}}]}
+
+
+def _overflow_chat(client) -> Chat:
+    chat = Chat(client, ctx_ratio=0.9)
+    chat.append("user", "msg1")
+    chat.append("assistant", "resp1")
+    chat.append("user", "msg2")
+    assert len(chat.conv) == 4
+    return chat
+
+
+def test_send_recovers_from_prompt_too_long(caplog):
+    client = OverflowClient()
+    chat = _overflow_chat(client)
+    result = chat.send()
+    assert result["choices"][0]["message"]["content"] == "final"
+    assert client.main_calls == 2
+    assert client.compressions == 1
+    assert chat.conv[2] == {
+        "role": "system",
+        "content": "[Context compressed: 1 previous messages summarized]\nsummary",
+    }
+    assert result["compression_usage"] == {
+        "prompt_tokens": 40,
+        "completion_tokens": 8,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "prompt_time": 0.5,
+        "completion_time": 0.3,
+        "cost": 0.01,
+    }
+    assert len(caplog.records) == 1
+    assert caplog.records[0].levelname == "WARNING"
+    assert caplog.records[0].message == (
+        "Prompt exceeds the model context window, forcing compression"
+    )
+
+
+def test_send_reraises_when_compression_does_not_reduce_tokens():
+    client = OverflowClient(token_step=0)
+    chat = _overflow_chat(client)
+    with pytest.raises(requests.exceptions.HTTPError) as excinfo:
+        chat.send()
+    assert excinfo.value.response.status_code == 400
+    assert client.main_calls == 1
+    assert client.compressions == 1
+
+
+def test_send_stops_recovering_after_max_overflow_recoveries():
+    client = OverflowClient(token_step=1, overflow_attempts=100)
+    chat = _overflow_chat(client)
+    with pytest.raises(requests.exceptions.HTTPError) as excinfo:
+        chat.send()
+    assert excinfo.value.response.status_code == 400
+    assert client.main_calls == 4
+    assert client.compressions == 3
+
+
+@pytest.mark.parametrize(
+    ("status_code", "message"),
+    [
+        (400, "invalid model name"),
+        (500, "prompt is too long: 210000 tokens > 200000 maximum"),
+    ],
+)
+def test_send_does_not_recover_from_other_errors(status_code, message):
+    client = OverflowClient(
+        overflow_attempts=100, status_code=status_code, message=message
+    )
+    chat = _overflow_chat(client)
+    with pytest.raises(requests.exceptions.HTTPError) as excinfo:
+        chat.send()
+    assert excinfo.value.response.status_code == status_code
+    assert client.main_calls == 1
+    assert client.compressions == 0
 
 
 # ===========================================================================

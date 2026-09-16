@@ -14,9 +14,11 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+import requests
+
 from tiz.audio_inference_clients import AudioInferenceClient
 from tiz.conversion_sandbox import ConversionSandbox
-from tiz.inference_clients import InferenceClient
+from tiz.inference_clients import InferenceClient, is_prompt_too_long_error
 from tiz.log import get_logger
 from tiz.manifest_parser import ConfirmationSpec
 from tiz.tools.base import Tool
@@ -695,11 +697,22 @@ class Chat:
             "cost": summary.get("cost", 0),
         }
 
+    def _compress_once(self, compression_usage: dict[str, Any]) -> None:
+        """Compress the context once, accumulating the usage.
+
+        Args:
+            compression_usage: Running compression usage dict to update.
+        """
+        cu = self.compress_context()
+        for key in compression_usage:
+            compression_usage[key] += cu.get(key, 0)
+
     def send(self, timeout: float | None = None) -> dict[str, Any]:
         """Send the current conversation to the LLM.
 
         Handles context compression if the token count approaches
-        the context size limit.
+        the context size limit, and recovers from a backend that
+        rejects the prompt as too long by compressing and retrying.
 
         Args:
             timeout: Optional request timeout in seconds.
@@ -724,9 +737,7 @@ class Chat:
         max_compressions = 3
         compression_attempts = 0
         while int(round(self.ctx_size * self.ctx_ratio)) <= tcount:
-            cu = self.compress_context()
-            for key in compression_usage:
-                compression_usage[key] += cu.get(key, 0)
+            self._compress_once(compression_usage)
             data = self._build_request_data()
             new_tcount = self.client.count_tokens(data["messages"])
             if new_tcount >= tcount:
@@ -762,13 +773,36 @@ class Chat:
         else:
             callback = None
 
-        result = self.client.chat(
-            messages=data["messages"],
-            sampling_params=sampling_params,
-            update_callback=callback,
-            stream=self.update_callback is not None,
-            timeout=timeout,
-        )
+        max_overflow_recoveries = 3
+        overflow_recoveries = 0
+        result: dict[str, Any] = {}
+        while True:
+            try:
+                result = self.client.chat(
+                    messages=data["messages"],
+                    sampling_params=sampling_params,
+                    update_callback=callback,
+                    stream=self.update_callback is not None,
+                    timeout=timeout,
+                )
+            except requests.exceptions.HTTPError as exc:
+                if overflow_recoveries >= max_overflow_recoveries:
+                    raise
+                if not is_prompt_too_long_error(exc):
+                    raise
+                logger.warning(
+                    "Prompt exceeds the model context window, forcing compression"
+                )
+                before = self.client.count_tokens(data["messages"])
+                self._compress_once(compression_usage)
+                data = self._build_request_data()
+                tcount = self.client.count_tokens(data["messages"])
+                if tcount >= before:
+                    # Compression cannot shrink the prompt any further
+                    raise
+                overflow_recoveries += 1
+            else:
+                break
         if self._current_tool_calls:
             merged_tool_calls = self._merge_tool_calls(self._current_tool_calls)
             if "choices" in result and result["choices"]:

@@ -2985,6 +2985,62 @@ class TestValidateHost:
             validate_host("")
 
 
+def _http_error(status_code: int, body: str) -> requests.exceptions.HTTPError:
+    """Build an HTTPError carrying a response with the given status/body."""
+    response = requests.Response()
+    response.status_code = status_code
+    response._content = body.encode()
+    return requests.exceptions.HTTPError(response=response)
+
+
+class TestIsPromptTooLongError:
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "prompt is too long: 210000 tokens > 200000 maximum",
+            "Prompt Too Long",
+            "input is too long for this model",
+            "context length exceeded",
+            "maximum context length is 8192 tokens",
+            "the request exceeds the available context size, try increasing it",
+        ],
+    )
+    def test_detects_known_markers(self, body):
+        from tiz.inference_clients import is_prompt_too_long_error
+
+        assert is_prompt_too_long_error(_http_error(400, body)) is True
+
+    def test_non_400_status_not_detected(self):
+        from tiz.inference_clients import is_prompt_too_long_error
+
+        error = _http_error(500, "prompt is too long")
+        assert is_prompt_too_long_error(error) is False
+
+    def test_unrelated_400_not_detected(self):
+        from tiz.inference_clients import is_prompt_too_long_error
+
+        error = _http_error(400, "invalid model name")
+        assert is_prompt_too_long_error(error) is False
+
+    def test_empty_body_not_detected(self):
+        from tiz.inference_clients import is_prompt_too_long_error
+
+        error = _http_error(400, "")
+        assert is_prompt_too_long_error(error) is False
+
+    def test_non_http_error_not_detected(self):
+        from tiz.inference_clients import is_prompt_too_long_error
+
+        assert is_prompt_too_long_error(ValueError("prompt is too long")) is False
+
+    def test_http_error_without_response_not_detected(self):
+        from tiz.inference_clients import is_prompt_too_long_error
+
+        error = requests.exceptions.HTTPError("prompt is too long")
+        assert error.response is None
+        assert is_prompt_too_long_error(error) is False
+
+
 class TestOpenRouterFindModel:
     def test_find_model_found(self):
         client = OpenRouter(api_key="test-key")
