@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import mimetypes
 import os
 import random
 import time
@@ -1393,6 +1394,61 @@ class AnthropicClient(InferenceClient):
         )
         return cached_tokens, cache_write_tokens
 
+    @staticmethod
+    def _parse_data_url(url: str) -> tuple[str, str] | None:
+        """Split a base64 ``data:`` URL into ``(media_type, data)``.
+
+        Returns ``None`` when *url* is not a well-formed base64 data URL.
+        """
+        if not url.startswith("data:") or "," not in url:
+            return None
+        header, _, data = url.partition(",")
+        media_type = header[len("data:") :].split(";")[0]
+        if not media_type or ";base64" not in header:
+            return None
+        return media_type, data
+
+    @classmethod
+    def _convert_content_block(cls, block: dict[str, Any]) -> dict[str, Any]:
+        """Convert an OpenAI-format content block to Anthropic format.
+
+        Plain text blocks are already identical in both formats.  Media
+        blocks (``image_url`` and ``file``) are rewritten into Anthropic's
+        ``source`` form so Claude accepts them instead of rejecting the
+        request.
+        """
+        block_type = block.get("type", "")
+        if block_type == "image_url":
+            url = block.get("image_url", {}).get("url", "")
+            parsed = cls._parse_data_url(url)
+            if parsed is not None:
+                media_type, data = parsed
+                return {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": media_type,
+                        "data": data,
+                    },
+                }
+            if url:
+                return {"type": "image", "source": {"type": "url", "url": url}}
+        elif block_type == "file":
+            file_obj = block.get("file", {})
+            media_type = file_obj.get("media_type") or (
+                mimetypes.guess_type(file_obj.get("filename", ""))[0]
+                or "application/pdf"
+            )
+            return {
+                "type": "document",
+                "source": {
+                    "type": "base64",
+                    "media_type": media_type,
+                    "data": file_obj.get("file_data", ""),
+                },
+            }
+        return block
+
     def _convert_messages(
         self, messages: list[dict[str, Any]]
     ) -> tuple[str | list[dict[str, Any]] | None, list[dict[str, Any]]]:
@@ -1447,7 +1503,11 @@ class AnthropicClient(InferenceClient):
                 anthropic_msgs.append({"role": "assistant", "content": blocks})
                 continue
 
-            anthropic_msgs.append({"role": role, "content": content or ""})
+            if isinstance(content, list) and content:
+                content = [self._convert_content_block(b) for b in content]
+            else:
+                content = content or ""
+            anthropic_msgs.append({"role": role, "content": content})
 
         system: str | list[dict[str, Any]] | None = None
         if len(system_parts) == 1:
@@ -1490,7 +1550,7 @@ class AnthropicClient(InferenceClient):
 
     def input_modes(self, _model: str = "") -> list[str]:
         """Return the supported input modalities for Claude models."""
-        return ["text", "image"]
+        return ["text", "image", "file"]
 
     def output_modes(self, _model: str = "") -> list[str]:
         """Return the supported output modalities for Claude models."""

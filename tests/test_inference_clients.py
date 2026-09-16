@@ -3341,6 +3341,213 @@ class TestAnthropicClientConvertMessages:
         ]
 
 
+class TestAnthropicClientParseDataUrl:
+    def test_valid_data_url(self):
+        parsed = AnthropicClient._parse_data_url("data:image/png;base64,QUJD")
+        assert parsed == ("image/png", "QUJD")
+
+    def test_valid_data_url_empty_payload(self):
+        parsed = AnthropicClient._parse_data_url("data:application/pdf;base64,")
+        assert parsed == ("application/pdf", "")
+
+    def test_missing_data_prefix(self):
+        assert AnthropicClient._parse_data_url("https://example.com/a.png") is None
+
+    def test_missing_comma(self):
+        assert AnthropicClient._parse_data_url("data:image/png;base64") is None
+
+    def test_empty_media_type(self):
+        assert AnthropicClient._parse_data_url("data:;base64,QUJD") is None
+
+    def test_missing_base64_marker(self):
+        assert AnthropicClient._parse_data_url("data:image/png,QUJD") is None
+
+    def test_empty_string(self):
+        assert AnthropicClient._parse_data_url("") is None
+
+
+class TestAnthropicClientConvertContentBlock:
+    def test_text_block_passthrough(self):
+        block = {"type": "text", "text": "hello"}
+        assert AnthropicClient._convert_content_block(block) == block
+
+    def test_unknown_block_type_passthrough(self):
+        block = {"type": "input_audio", "input_audio": {"data": "x", "format": "wav"}}
+        assert AnthropicClient._convert_content_block(block) == block
+
+    def test_image_url_base64(self):
+        block = {
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64,QUJD"},
+        }
+        assert AnthropicClient._convert_content_block(block) == {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": "QUJD",
+            },
+        }
+
+    def test_image_url_remote(self):
+        block = {
+            "type": "image_url",
+            "image_url": {"url": "https://example.com/a.png"},
+        }
+        assert AnthropicClient._convert_content_block(block) == {
+            "type": "image",
+            "source": {"type": "url", "url": "https://example.com/a.png"},
+        }
+
+    def test_image_url_empty_returned_unchanged(self):
+        block = {"type": "image_url", "image_url": {"url": ""}}
+        assert AnthropicClient._convert_content_block(block) == block
+
+    def test_image_url_missing_key_returned_unchanged(self):
+        block = {"type": "image_url"}
+        assert AnthropicClient._convert_content_block(block) == block
+
+    def test_file_with_explicit_media_type(self):
+        block = {
+            "type": "file",
+            "file": {
+                "filename": "doc.pdf",
+                "media_type": "application/x-custom",
+                "file_data": "QUJD",
+            },
+        }
+        assert AnthropicClient._convert_content_block(block) == {
+            "type": "document",
+            "source": {
+                "type": "base64",
+                "media_type": "application/x-custom",
+                "data": "QUJD",
+            },
+        }
+
+    def test_file_media_type_guessed_from_filename(self):
+        block = {
+            "type": "file",
+            "file": {"filename": "photo.png", "file_data": "QUJD"},
+        }
+        assert AnthropicClient._convert_content_block(block) == {
+            "type": "document",
+            "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": "QUJD",
+            },
+        }
+
+    def test_file_unknown_filename_defaults_to_pdf(self):
+        block = {"type": "file", "file": {"filename": "noext", "file_data": "QUJD"}}
+        assert AnthropicClient._convert_content_block(block) == {
+            "type": "document",
+            "source": {
+                "type": "base64",
+                "media_type": "application/pdf",
+                "data": "QUJD",
+            },
+        }
+
+    def test_file_missing_file_key(self):
+        block = {"type": "file"}
+        assert AnthropicClient._convert_content_block(block) == {
+            "type": "document",
+            "source": {
+                "type": "base64",
+                "media_type": "application/pdf",
+                "data": "",
+            },
+        }
+
+
+class TestAnthropicClientConvertMessagesMedia:
+    def test_user_message_with_image_block(self):
+        client = AnthropicClient(api_key="sk-ant-test")
+        system, msgs = client._convert_messages(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "look"},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "data:image/jpeg;base64,QUJD"},
+                        },
+                    ],
+                }
+            ]
+        )
+        assert system is None
+        assert msgs == [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "look"},
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/jpeg",
+                            "data": "QUJD",
+                        },
+                    },
+                ],
+            }
+        ]
+
+    def test_user_message_with_file_block(self):
+        client = AnthropicClient(api_key="sk-ant-test")
+        _system, msgs = client._convert_messages(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "file",
+                            "file": {"filename": "a.pdf", "file_data": "QUJD"},
+                        }
+                    ],
+                }
+            ]
+        )
+        assert msgs == [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "document",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "application/pdf",
+                            "data": "QUJD",
+                        },
+                    }
+                ],
+            }
+        ]
+
+    def test_assistant_message_with_list_content(self):
+        client = AnthropicClient(api_key="sk-ant-test")
+        _system, msgs = client._convert_messages(
+            [{"role": "assistant", "content": [{"type": "text", "text": "hi"}]}]
+        )
+        assert msgs == [
+            {"role": "assistant", "content": [{"type": "text", "text": "hi"}]}
+        ]
+
+    def test_empty_list_content_becomes_empty_string(self):
+        client = AnthropicClient(api_key="sk-ant-test")
+        _system, msgs = client._convert_messages([{"role": "user", "content": []}])
+        assert msgs == [{"role": "user", "content": ""}]
+
+    def test_none_content_becomes_empty_string(self):
+        client = AnthropicClient(api_key="sk-ant-test")
+        _system, msgs = client._convert_messages([{"role": "user", "content": None}])
+        assert msgs == [{"role": "user", "content": ""}]
+
+
 class TestAnthropicClientConvertTools:
     def test_convert_tools_empty(self):
         result = AnthropicClient._convert_tools([])
@@ -3478,15 +3685,18 @@ class TestAnthropicClientToolsSupport:
 
 
 class TestAnthropicClientInputModes:
-    def test_input_modes_include_text_and_image(self):
+    def test_input_modes_include_text_image_and_file(self):
         client = AnthropicClient(api_key="sk-ant-test")
         modes = client.input_modes()
         assert "text" in modes
         assert "image" in modes
+        assert "file" in modes
+        assert "audio" not in modes
+        assert "video" not in modes
 
     def test_input_modes_with_model_arg_ignored(self):
         client = AnthropicClient(api_key="sk-ant-test")
-        assert client.input_modes("any-model") == ["text", "image"]
+        assert client.input_modes("any-model") == ["text", "image", "file"]
 
 
 class TestAnthropicClientOutputModes:
