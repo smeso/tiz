@@ -28,7 +28,7 @@ class DummyClient(InferenceClient):
     def get_models(self):
         return ["dummy-model"]
 
-    def count_tokens(self, _messages, _model=""):
+    def count_tokens(self, _messages, _sampling_params=None, _model=""):
         return 10
 
     def tools_support(self, _model=""):
@@ -2044,7 +2044,7 @@ class TestOpenAICompatibleBuildStreamResult:
             def get_models(self):
                 return []
 
-            def count_tokens(self, messages, _model=""):
+            def count_tokens(self, messages, _sampling_params=None, _model=""):
                 return 0
 
             def tools_support(self, model=""):
@@ -2104,7 +2104,7 @@ class TestOpenAICompatibleBuildStreamResult:
             def get_models(self):
                 return []
 
-            def count_tokens(self, messages, _model=""):
+            def count_tokens(self, messages, _sampling_params=None, _model=""):
                 return 0
 
             def tools_support(self, model=""):
@@ -2563,7 +2563,7 @@ class TestOpenAICompatibleStreamHooks:
             def get_models(self):
                 return []
 
-            def count_tokens(self, messages, _model=""):
+            def count_tokens(self, messages, _sampling_params=None, _model=""):
                 return 0
 
             def tools_support(self, model=""):
@@ -2638,7 +2638,7 @@ class TestOpenAICompatibleStreamHooks:
             def get_models(self):
                 return []
 
-            def count_tokens(self, messages, _model=""):
+            def count_tokens(self, messages, _sampling_params=None, _model=""):
                 return 0
 
             def tools_support(self, model=""):
@@ -2713,7 +2713,7 @@ class TestOpenAICompatibleStreamHooks:
             def get_models(self):
                 return []
 
-            def count_tokens(self, messages, _model=""):
+            def count_tokens(self, messages, _sampling_params=None, _model=""):
                 return 0
 
             def tools_support(self, model=""):
@@ -3117,6 +3117,10 @@ class TestAnthropicClientInit:
         assert client.timeout == 60.0
         assert client.message_timeout is None
         assert client.url == "https://api.anthropic.com/v1/messages"
+        assert (
+            client.url_count_tokens
+            == "https://api.anthropic.com/v1/messages/count_tokens"
+        )
         assert client.headers["x-api-key"] == "sk-ant-test"
         assert client.headers["anthropic-version"] == "2023-06-01"
         assert client.headers["Content-Type"] == "application/json"
@@ -3625,56 +3629,186 @@ class TestAnthropicClientGetModels:
 
 
 class TestAnthropicClientCountTokens:
-    def test_count_tokens_heuristic(self):
+    @staticmethod
+    def _mock_response(input_tokens: int = 42) -> MagicMock:
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {"input_tokens": input_tokens}
+        return mock_resp
+
+    def test_count_tokens_success(self):
         client = AnthropicClient(api_key="sk-ant-test")
         messages = [
             {"role": "user", "content": "Hello world"},
             {"role": "assistant", "content": "Hi there"},
         ]
-        count = client.count_tokens(messages)
-        total_chars = len("Hello world") + len("Hi there")
-        assert count == max(1, total_chars // 4 + 2 * 5)
-
-    def test_count_tokens_empty_content(self):
-        client = AnthropicClient(api_key="sk-ant-test")
-        count = client.count_tokens([{"role": "user", "content": ""}])
-        assert count == 5
-
-    def test_count_tokens_missing_content(self):
-        client = AnthropicClient(api_key="sk-ant-test")
-        count = client.count_tokens([{"role": "user"}])
-        assert count == 5
-
-    def test_count_tokens_empty_messages(self):
-        client = AnthropicClient(api_key="sk-ant-test")
-        count = client.count_tokens([])
-        assert count == 1
-
-    def test_count_tokens_with_preserve_thinking(self):
-        client = AnthropicClient(api_key="sk-ant-test", preserve_thinking=True)
-        messages = [
-            {
-                "role": "assistant",
-                "content": "Final answer",
-                "reasoning_content": "Let me think...",
+        mock_resp = self._mock_response(42)
+        with patch(
+            "tiz.inference_clients.requests.post", return_value=mock_resp
+        ) as mock_post:
+            count = client.count_tokens(messages)
+        assert count == 42
+        assert mock_post.call_args.args[0] == (
+            "https://api.anthropic.com/v1/messages/count_tokens"
+        )
+        assert mock_post.call_args.kwargs == {
+            "headers": client.headers,
+            "json": {
+                "model": "claude-sonnet-5",
+                "messages": [
+                    {"role": "user", "content": "Hello world"},
+                    {"role": "assistant", "content": "Hi there"},
+                ],
             },
-        ]
-        count = client.count_tokens(messages)
-        total_chars = len("Final answer") + len("Let me think...")
-        assert count == max(1, total_chars // 4 + 1 * 5)
+            "timeout": 60.0,
+        }
 
-    def test_count_tokens_reasoning_not_counted_when_not_preserved(self):
-        client = AnthropicClient(api_key="sk-ant-test", preserve_thinking=False)
-        messages = [
-            {
-                "role": "assistant",
-                "content": "Final answer",
-                "reasoning_content": "Let me think...",
-            },
+    def test_count_tokens_with_system_message(self):
+        client = AnthropicClient(api_key="sk-ant-test")
+        mock_resp = self._mock_response(7)
+        with patch(
+            "tiz.inference_clients.requests.post", return_value=mock_resp
+        ) as mock_post:
+            count = client.count_tokens(
+                [
+                    {"role": "system", "content": "You are helpful"},
+                    {"role": "user", "content": "Hi"},
+                ]
+            )
+        assert count == 7
+        payload = mock_post.call_args.kwargs["json"]
+        assert payload["system"] == "You are helpful"
+        assert payload["messages"] == [{"role": "user", "content": "Hi"}]
+
+    def test_count_tokens_with_multiple_system_messages(self):
+        client = AnthropicClient(api_key="sk-ant-test")
+        mock_resp = self._mock_response(9)
+        with patch(
+            "tiz.inference_clients.requests.post", return_value=mock_resp
+        ) as mock_post:
+            count = client.count_tokens(
+                [
+                    {"role": "system", "content": "One"},
+                    {"role": "system", "content": "Two"},
+                    {"role": "user", "content": "Hi"},
+                ]
+            )
+        assert count == 9
+        payload = mock_post.call_args.kwargs["json"]
+        assert payload["system"] == [
+            {"type": "text", "text": "One"},
+            {"type": "text", "text": "Two"},
         ]
-        count = client.count_tokens(messages)
-        total_chars = len("Final answer")
-        assert count == max(1, total_chars // 4 + 1 * 5)
+
+    def test_count_tokens_with_tools(self):
+        client = AnthropicClient(api_key="sk-ant-test")
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "search",
+                    "description": "Search",
+                    "parameters": {"type": "object"},
+                },
+            }
+        ]
+        mock_resp = self._mock_response(99)
+        with patch(
+            "tiz.inference_clients.requests.post", return_value=mock_resp
+        ) as mock_post:
+            count = client.count_tokens(
+                [{"role": "user", "content": "Hi"}], {"tools": tools}
+            )
+        assert count == 99
+        payload = mock_post.call_args.kwargs["json"]
+        assert payload["tools"] == [
+            {
+                "name": "search",
+                "description": "Search",
+                "input_schema": {"type": "object"},
+            }
+        ]
+
+    def test_count_tokens_with_tools_from_default_sampling_params(self):
+        tools = [
+            {
+                "type": "function",
+                "function": {"name": "search", "description": "d", "parameters": {}},
+            }
+        ]
+        client = AnthropicClient(
+            api_key="sk-ant-test", sampling_params={"tools": tools}
+        )
+        mock_resp = self._mock_response(11)
+        with patch(
+            "tiz.inference_clients.requests.post", return_value=mock_resp
+        ) as mock_post:
+            count = client.count_tokens([{"role": "user", "content": "Hi"}])
+        assert count == 11
+        payload = mock_post.call_args.kwargs["json"]
+        assert payload["tools"] == [
+            {"name": "search", "description": "d", "input_schema": {}}
+        ]
+
+    def test_count_tokens_tools_not_convertible(self):
+        client = AnthropicClient(api_key="sk-ant-test")
+        mock_resp = self._mock_response(3)
+        with patch(
+            "tiz.inference_clients.requests.post", return_value=mock_resp
+        ) as mock_post:
+            count = client.count_tokens(
+                [{"role": "user", "content": "Hi"}],
+                {"tools": [{"type": "not_function", "name": "x"}]},
+            )
+        assert count == 3
+        payload = mock_post.call_args.kwargs["json"]
+        assert "tools" not in payload
+
+    def test_count_tokens_sampling_params_without_tools(self):
+        client = AnthropicClient(api_key="sk-ant-test")
+        mock_resp = self._mock_response(4)
+        with patch(
+            "tiz.inference_clients.requests.post", return_value=mock_resp
+        ) as mock_post:
+            count = client.count_tokens(
+                [{"role": "user", "content": "Hi"}], {"temperature": 0.5}
+            )
+        assert count == 4
+        payload = mock_post.call_args.kwargs["json"]
+        assert "tools" not in payload
+        assert "temperature" not in payload
+
+    def test_count_tokens_with_explicit_model(self):
+        client = AnthropicClient(api_key="sk-ant-test", default_model="default-model")
+        mock_resp = self._mock_response(5)
+        with patch(
+            "tiz.inference_clients.requests.post", return_value=mock_resp
+        ) as mock_post:
+            count = client.count_tokens(
+                [{"role": "user", "content": "Hi"}], _model="other-model"
+            )
+        assert count == 5
+        payload = mock_post.call_args.kwargs["json"]
+        assert payload["model"] == "other-model"
+
+    def test_count_tokens_uses_message_timeout(self):
+        client = AnthropicClient(api_key="sk-ant-test", message_timeout=5.0)
+        mock_resp = self._mock_response(6)
+        with patch(
+            "tiz.inference_clients.requests.post", return_value=mock_resp
+        ) as mock_post:
+            count = client.count_tokens([{"role": "user", "content": "Hi"}])
+        assert count == 6
+        assert mock_post.call_args.kwargs["timeout"] == 5.0
+
+    def test_count_tokens_raises_on_http_error(self):
+        client = AnthropicClient(api_key="sk-ant-test")
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status.side_effect = requests.exceptions.HTTPError("boom")
+        with (
+            patch("tiz.inference_clients.requests.post", return_value=mock_resp),
+            pytest.raises(requests.exceptions.HTTPError),
+        ):
+            client.count_tokens([{"role": "user", "content": "Hi"}])
 
 
 class TestAnthropicClientToolsSupport:

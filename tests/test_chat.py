@@ -87,7 +87,7 @@ class MockInferenceClient:
     def get_context_size(self) -> int:
         return self._context_size
 
-    def count_tokens(self, _messages: list) -> int:
+    def count_tokens(self, _messages: list, _sampling_params=None) -> int:
         return self._token_count
 
     def input_modes(self) -> list[str]:
@@ -1296,7 +1296,7 @@ def test_send_message_with_tool_calls():
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -1346,7 +1346,7 @@ def test_send_message_tool_call_malformed_json(caplog):
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -1404,7 +1404,7 @@ def test_send_message_tool_call_unknown_tool(caplog):
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -1519,7 +1519,7 @@ def test_send_message_tool_calls_without_tools_defined():
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -1581,7 +1581,7 @@ def test_compress_context():
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -1628,7 +1628,7 @@ def test_compress_context_returns_usage():
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -1740,7 +1740,7 @@ def test_compress_context_off_by_one_fixed():
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -1791,7 +1791,7 @@ def test_compress_context_when_send_message_returns_none_message():
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -1835,7 +1835,7 @@ def test_send_context_compression_propagates_usage():
         def get_context_size(self):
             return 100
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             self.call_count += 1
             if self.call_count <= 2:
                 return 95
@@ -1887,7 +1887,7 @@ def test_send_message_with_compression_accumulates_usage():
         def get_context_size(self):
             return 100
 
-        def count_tokens(self, messages):
+        def count_tokens(self, messages, _sampling_params=None):
             # Sub-task has summarization system prompt, return low token count
             if any("summarize" in (m.get("content") or "") for m in messages):
                 return 10
@@ -1974,7 +1974,7 @@ def test_send_with_update_callback():
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -2007,7 +2007,7 @@ def test_send_with_tool_calls_in_stream():
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -2071,7 +2071,7 @@ def test_send_with_tool_calls_multiple_chunks():
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -2161,7 +2161,7 @@ def test_send_no_choices_in_result_with_tool_calls():
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -2205,7 +2205,7 @@ def test_send_choices_but_no_message_with_tool_calls():
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -2258,7 +2258,7 @@ def test_send_context_compression_trigger():
         def get_context_size(self):
             return 100
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             self.call_count += 1
             if self.call_count <= 2:
                 return 95
@@ -2299,7 +2299,7 @@ def test_send_compression_no_token_reduction_breaks():
         def get_context_size(self):
             return 100
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 95
 
         def input_modes(self):
@@ -2332,7 +2332,7 @@ def test_send_compression_max_attempts_guard():
         def get_context_size(self):
             return 100
 
-        def count_tokens(self, messages):
+        def count_tokens(self, messages, _sampling_params=None):
             self.call_count += 1
             # Subtask (system has "summarizer") should not enter its own loop
             if any("summarizer" in (m.get("content") or "") for m in messages):
@@ -2409,7 +2409,7 @@ class OverflowClient:
     def get_context_size(self) -> int:
         return 1000
 
-    def count_tokens(self, messages):
+    def count_tokens(self, messages, _sampling_params=None):
         if self._is_summarizer(messages):
             return 10
         return self.main_tokens
@@ -2784,7 +2784,7 @@ def test_send_message_empty_choice_dict():
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -2870,7 +2870,7 @@ def test_replay_removes_last_assistant_and_sends():
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -2916,7 +2916,7 @@ def test_replay_removes_multiple_assistant_messages():
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -2969,7 +2969,7 @@ def test_replay_with_timeout():
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -3041,7 +3041,7 @@ def test_send_message_result_tool_calls_single_tool():
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -3096,7 +3096,7 @@ def test_send_message_result_tool_calls_multiple_tools():
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -3162,7 +3162,7 @@ def test_send_message_result_tool_calls_tool_not_found(caplog):
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -3215,7 +3215,7 @@ def test_send_message_result_tool_calls_malformed_json(caplog):
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -3268,7 +3268,7 @@ def test_send_message_result_tool_calls_with_usage_and_timings():
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -3345,7 +3345,7 @@ def test_send_message_result_tool_calls_with_reasoning():
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -3407,7 +3407,7 @@ def test_send_message_result_tool_calls_mixed_found_and_not_found():
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -3464,7 +3464,7 @@ def test_send_message_result_tool_calls_accumulated_across_rounds():
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -3746,7 +3746,7 @@ def test_send_message_tool_confirmation_rejected():
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -3817,7 +3817,7 @@ def test_send_message_tool_confirmation_accepted():
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -3882,7 +3882,7 @@ def test_send_message_tool_confirmations_no_match_does_not_ask():
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -3945,7 +3945,7 @@ def test_send_message_tool_confirmations_different_tool_no_interference():
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -4015,7 +4015,7 @@ def test_tool_confirmation_with_any_type():
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -4076,7 +4076,7 @@ def test_tool_confirmation_with_exact_type():
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -4139,7 +4139,7 @@ def test_tool_confirmation_rejected_then_continue_with_other_tools():
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -4236,7 +4236,7 @@ def test_send_message_tool_run_exception(caplog):
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -4332,7 +4332,7 @@ def test_send_message_choice_without_role_key():
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):
@@ -4387,7 +4387,7 @@ def test_send_message_tool_id_missing():
         def get_context_size(self):
             return 4096
 
-        def count_tokens(self, messages):  # noqa: ARG002
+        def count_tokens(self, messages, _sampling_params=None):  # noqa: ARG002
             return 10
 
         def input_modes(self):

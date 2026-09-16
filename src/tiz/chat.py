@@ -722,8 +722,11 @@ class Chat:
         """
         if self.ctx_size is None:
             self.ctx_size = self.client.get_context_size()
+        sampling_params: dict[str, Any] = {}
+        if self.tool_definitions:
+            sampling_params["tools"] = self.tool_definitions
         data = self._build_request_data()
-        tcount = self.client.count_tokens(data["messages"])
+        tcount = self.client.count_tokens(data["messages"], sampling_params)
 
         compression_usage: dict[str, Any] = {
             "prompt_tokens": 0,
@@ -739,17 +742,13 @@ class Chat:
         while int(round(self.ctx_size * self.ctx_ratio)) <= tcount:
             self._compress_once(compression_usage)
             data = self._build_request_data()
-            new_tcount = self.client.count_tokens(data["messages"])
+            new_tcount = self.client.count_tokens(data["messages"], sampling_params)
             if new_tcount >= tcount:
                 break
             tcount = new_tcount
             compression_attempts += 1
             if compression_attempts >= max_compressions:
                 break
-
-        sampling_params: dict[str, Any] = {}
-        if self.tool_definitions:
-            sampling_params["tools"] = self.tool_definitions
 
         self._current_tool_calls = {}
 
@@ -793,10 +792,10 @@ class Chat:
                 logger.warning(
                     "Prompt exceeds the model context window, forcing compression"
                 )
-                before = self.client.count_tokens(data["messages"])
+                before = self.client.count_tokens(data["messages"], sampling_params)
                 self._compress_once(compression_usage)
                 data = self._build_request_data()
-                tcount = self.client.count_tokens(data["messages"])
+                tcount = self.client.count_tokens(data["messages"], sampling_params)
                 if tcount >= before:
                     # Compression cannot shrink the prompt any further
                     raise

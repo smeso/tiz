@@ -173,11 +173,18 @@ class InferenceClient(ABC):
         ...  # pragma: no cover
 
     @abstractmethod
-    def count_tokens(self, messages: list[dict[str, str]], _model: str = "") -> int:
-        """Count the tokens in a list of messages.
+    def count_tokens(
+        self,
+        messages: list[dict[str, Any]],
+        sampling_params: SamplingParams | None = None,
+        _model: str = "",
+    ) -> int:
+        """Count the tokens in a request payload.
 
         Args:
             messages: The list of message dicts with ``role`` and ``content``.
+            sampling_params: Optional sampling parameters (e.g. ``tools``) that
+                travel alongside ``messages`` in a chat request.
             model: The model identifier to use for token counting.
 
         Returns:
@@ -886,7 +893,12 @@ class LlamaCpp(OpenAICompatibleClient):
             return False
         return bool(data.get("status") == "ok")
 
-    def count_tokens(self, messages: list[dict[str, str]], _model: str = "") -> int:
+    def count_tokens(
+        self,
+        messages: list[dict[str, Any]],
+        _sampling_params: SamplingParams | None = None,
+        _model: str = "",
+    ) -> int:
         """Count tokens via the llama.cpp ``/v1/messages/count_tokens`` endpoint."""
         resolved = self._resolve_model(_model)
         resp = requests.post(
@@ -1000,7 +1012,12 @@ class DwarfStar4(OpenAICompatibleClient):
         """Return credit balance (always zero for DwarfStar4)."""
         return {"total_credits": 0.0, "total_usage": 0.0}
 
-    def count_tokens(self, messages: list[dict[str, str]], _model: str = "") -> int:
+    def count_tokens(
+        self,
+        messages: list[dict[str, Any]],
+        _sampling_params: SamplingParams | None = None,
+        _model: str = "",
+    ) -> int:
         """Estimate token count using DeepSeek-specific heuristics.
 
         DeepSeek's BPE tokenizer averages ~3 characters per token for typical
@@ -1155,7 +1172,12 @@ class OpenRouter(OpenAICompatibleClient):
             "total_usage": float(credits_data.get("total_usage", 0)),
         }
 
-    def count_tokens(self, messages: list[dict[str, str]], _model: str = "") -> int:
+    def count_tokens(
+        self,
+        messages: list[dict[str, Any]],
+        _sampling_params: SamplingParams | None = None,
+        _model: str = "",
+    ) -> int:
         """Estimate token count without making an API call.
 
         Uses a heuristic of ~4 characters per token plus a small overhead per
@@ -1226,7 +1248,7 @@ class AnthropicClient(InferenceClient):
     Supports both streaming and non-streaming chat completions,
     thinking/reasoning content, and tool use.
 
-    * Token counting uses a heuristic (no standalone endpoint).
+    * Token counting uses the exact ``POST /v1/messages/count_tokens`` endpoint.
     * Prompt caching is enabled by attaching ephemeral cache breakpoints to
       the system prompt, the tool definitions and the conversation tail.
     """
@@ -1259,6 +1281,7 @@ class AnthropicClient(InferenceClient):
         self.timeout = timeout
         self.message_timeout = message_timeout
         self.url = f"{self.BASE_URL}/v1/messages"
+        self.url_count_tokens = f"{self.BASE_URL}/v1/messages/count_tokens"
         self.headers: dict[str, str] = {
             "Content-Type": "application/json",
             "User-Agent": USER_AGENT,
@@ -1530,19 +1553,44 @@ class AnthropicClient(InferenceClient):
         """Return the configured model (Anthropic does not expose a public list)."""
         return [self._resolve_model("")]
 
-    def count_tokens(self, messages: list[dict[str, str]], _model: str = "") -> int:
-        """Estimate token count using a heuristic.
+    def count_tokens(
+        self,
+        messages: list[dict[str, Any]],
+        sampling_params: SamplingParams | None = None,
+        _model: str = "",
+    ) -> int:
+        """Count tokens exactly via the Anthropic ``count_tokens`` endpoint.
 
-        Anthropic's tokenizer averages ~4 characters per token, with ~5
-        tokens of overhead per message for role markers and formatting.
+        The payload mirrors the one the chat request will send - the system
+        prompt, the converted messages and the tool definitions - so tool
+        schemas are not silently left out of the count.
         """
-        total_chars = 0
-        for msg in messages:
-            total_chars += len(msg.get("content", "") or "")
-            if self._preserve_thinking:
-                total_chars += len(msg.get("reasoning_content", "") or "")
-        num_messages = len(messages)
-        return max(1, total_chars // 4 + num_messages * 5)
+        system, anthropic_msgs = self._convert_messages(messages)
+
+        merged_params = self._sampling_params.copy()
+        if sampling_params is not None:
+            merged_params.update(sampling_params)
+
+        payload: dict[str, Any] = {
+            "model": self._resolve_model(_model),
+            "messages": anthropic_msgs,
+        }
+        if system is not None:
+            payload["system"] = system
+        tools_raw = merged_params.get("tools")
+        if tools_raw:
+            converted = self._convert_tools(tools_raw)
+            if converted:
+                payload["tools"] = converted
+
+        resp = requests.post(
+            self.url_count_tokens,
+            headers=self.headers,
+            json=payload,
+            timeout=self.message_timeout or self.timeout,
+        )
+        resp.raise_for_status()
+        return int(resp.json()["input_tokens"])
 
     def tools_support(self, _model: str = "") -> bool:
         """Return True - all Claude models support tool use."""
