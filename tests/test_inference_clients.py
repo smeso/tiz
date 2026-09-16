@@ -3687,6 +3687,7 @@ class TestAnthropicClientChatNonStream:
                 "name": "search",
                 "description": "Search",
                 "input_schema": {"type": "object"},
+                "cache_control": {"type": "ephemeral"},
             }
         ]
 
@@ -4260,7 +4261,11 @@ class TestAnthropicClientAdditional:
         assert "system" in json_data
         assert json_data["system"] == [
             {"type": "text", "text": "You are helpful."},
-            {"type": "text", "text": "Be concise."},
+            {
+                "type": "text",
+                "text": "Be concise.",
+                "cache_control": {"type": "ephemeral"},
+            },
         ]
 
     def test_chat_non_stream_connection_error_retry(self):
@@ -4934,3 +4939,545 @@ class TestAnthropicClientAdditional:
             pytest.raises(requests.exceptions.HTTPError),
         ):
             client._chat_stream({"model": "test"}, callback, max_retries=3)
+
+
+class TestAnthropicClientMarkCacheBreakpoint:
+    def test_sets_cache_control_on_block(self):
+        block: dict[str, Any] = {"type": "text", "text": "Hello"}
+        result = AnthropicClient._mark_cache_breakpoint(block)
+        assert result is None
+        assert block == {
+            "type": "text",
+            "text": "Hello",
+            "cache_control": {"type": "ephemeral"},
+        }
+
+    def test_overwrites_existing_cache_control(self):
+        block: dict[str, Any] = {"type": "text", "cache_control": {"type": "other"}}
+        assert AnthropicClient._mark_cache_breakpoint(block) is None
+        assert block["cache_control"] == {"type": "ephemeral"}
+
+    def test_does_not_share_cache_control_dict(self):
+        first: dict[str, Any] = {"type": "text"}
+        second: dict[str, Any] = {"type": "text"}
+        AnthropicClient._mark_cache_breakpoint(first)
+        AnthropicClient._mark_cache_breakpoint(second)
+        assert first["cache_control"] == {"type": "ephemeral"}
+        assert second["cache_control"] == {"type": "ephemeral"}
+        assert first["cache_control"] is not second["cache_control"]
+        assert first["cache_control"] is not AnthropicClient.CACHE_CONTROL
+
+
+class TestAnthropicClientApplyCacheControl:
+    def test_system_string_converted_to_block(self):
+        data: dict[str, Any] = {
+            "system": "You are helpful.",
+            "messages": [{"role": "user", "content": "Hi"}],
+        }
+        assert AnthropicClient._apply_cache_control(data) is None
+        assert data["system"] == [
+            {
+                "type": "text",
+                "text": "You are helpful.",
+                "cache_control": {"type": "ephemeral"},
+            }
+        ]
+
+    def test_system_list_marks_last_block_only(self):
+        data: dict[str, Any] = {
+            "system": [
+                {"type": "text", "text": "First."},
+                {"type": "text", "text": "Second."},
+            ],
+            "messages": [{"role": "user", "content": "Hi"}],
+        }
+        assert AnthropicClient._apply_cache_control(data) is None
+        assert data["system"] == [
+            {"type": "text", "text": "First."},
+            {
+                "type": "text",
+                "text": "Second.",
+                "cache_control": {"type": "ephemeral"},
+            },
+        ]
+
+    def test_system_absent_is_not_added(self):
+        data: dict[str, Any] = {"messages": [{"role": "user", "content": "Hi"}]}
+        assert AnthropicClient._apply_cache_control(data) is None
+        assert "system" not in data
+
+    def test_empty_system_list_kept_empty(self):
+        data: dict[str, Any] = {"system": [], "messages": []}
+        assert AnthropicClient._apply_cache_control(data) is None
+        assert data["system"] == []
+
+    def test_non_str_non_list_system_ignored(self):
+        data: dict[str, Any] = {"system": 123, "messages": []}
+        assert AnthropicClient._apply_cache_control(data) is None
+        assert data["system"] == 123
+
+    def test_tools_marks_last_definition_only(self):
+        data: dict[str, Any] = {
+            "tools": [
+                {"name": "a", "description": "", "input_schema": {}},
+                {"name": "b", "description": "", "input_schema": {}},
+            ],
+            "messages": [{"role": "user", "content": "Hi"}],
+        }
+        assert AnthropicClient._apply_cache_control(data) is None
+        assert data["tools"] == [
+            {"name": "a", "description": "", "input_schema": {}},
+            {
+                "name": "b",
+                "description": "",
+                "input_schema": {},
+                "cache_control": {"type": "ephemeral"},
+            },
+        ]
+
+    def test_tools_absent_is_not_added(self):
+        data: dict[str, Any] = {"messages": [{"role": "user", "content": "Hi"}]}
+        assert AnthropicClient._apply_cache_control(data) is None
+        assert "tools" not in data
+
+    def test_empty_tools_list_kept_empty(self):
+        data: dict[str, Any] = {"tools": [], "messages": []}
+        assert AnthropicClient._apply_cache_control(data) is None
+        assert data["tools"] == []
+
+    def test_non_list_tools_ignored(self):
+        data: dict[str, Any] = {"tools": {"name": "a"}, "messages": []}
+        assert AnthropicClient._apply_cache_control(data) is None
+        assert data["tools"] == {"name": "a"}
+
+    def test_messages_absent_returns_early(self):
+        data: dict[str, Any] = {"system": "Sys"}
+        assert AnthropicClient._apply_cache_control(data) is None
+        assert data["system"][0]["cache_control"] == {"type": "ephemeral"}
+
+    def test_empty_messages_returns_early(self):
+        data: dict[str, Any] = {"messages": []}
+        assert AnthropicClient._apply_cache_control(data) is None
+        assert data["messages"] == []
+
+    def test_non_list_messages_returns_early(self):
+        data: dict[str, Any] = {"messages": {"role": "user"}}
+        assert AnthropicClient._apply_cache_control(data) is None
+        assert data["messages"] == {"role": "user"}
+
+    def test_string_content_converted_to_block(self):
+        data: dict[str, Any] = {"messages": [{"role": "user", "content": "Hi"}]}
+        assert AnthropicClient._apply_cache_control(data) is None
+        assert data["messages"] == [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Hi",
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+            }
+        ]
+
+    def test_empty_string_content_left_untouched(self):
+        data: dict[str, Any] = {"messages": [{"role": "assistant", "content": ""}]}
+        assert AnthropicClient._apply_cache_control(data) is None
+        assert data["messages"] == [{"role": "assistant", "content": ""}]
+
+    def test_block_list_marks_last_block(self):
+        blocks: list[dict[str, Any]] = [
+            {"type": "text", "text": "thought"},
+            {"type": "tool_result", "tool_use_id": "tu_1", "content": "done"},
+        ]
+        data: dict[str, Any] = {"messages": [{"role": "user", "content": blocks}]}
+        assert AnthropicClient._apply_cache_control(data) is None
+        assert data["messages"][0]["content"] == [
+            {"type": "text", "text": "thought"},
+            {
+                "type": "tool_result",
+                "tool_use_id": "tu_1",
+                "content": "done",
+                "cache_control": {"type": "ephemeral"},
+            },
+        ]
+
+    def test_empty_block_list_left_untouched(self):
+        data: dict[str, Any] = {"messages": [{"role": "user", "content": []}]}
+        assert AnthropicClient._apply_cache_control(data) is None
+        assert data["messages"] == [{"role": "user", "content": []}]
+
+    def test_only_last_message_marked(self):
+        data: dict[str, Any] = {
+            "messages": [
+                {"role": "user", "content": "First"},
+                {"role": "assistant", "content": "Second"},
+            ]
+        }
+        assert AnthropicClient._apply_cache_control(data) is None
+        assert data["messages"][0] == {"role": "user", "content": "First"}
+        assert data["messages"][1]["content"][0]["cache_control"] == {
+            "type": "ephemeral"
+        }
+
+    def test_at_most_three_breakpoints(self):
+        data: dict[str, Any] = {
+            "system": "Sys",
+            "tools": [{"name": "a"}],
+            "messages": [{"role": "user", "content": "Hi"}],
+        }
+        assert AnthropicClient._apply_cache_control(data) is None
+        payload = json.dumps(data)
+        assert payload.count('"cache_control"') == 3
+
+
+class TestAnthropicClientMergeCacheUsage:
+    def test_empty_usage_keeps_counters(self):
+        assert AnthropicClient._merge_cache_usage({}, 7, 3) == (7, 3)
+
+    def test_reads_cache_counters(self):
+        usage = {"cache_read_input_tokens": 100, "cache_creation_input_tokens": 20}
+        assert AnthropicClient._merge_cache_usage(usage, 0, 0) == (100, 20)
+
+    def test_never_lowers_counters(self):
+        usage = {"cache_read_input_tokens": 10, "cache_creation_input_tokens": 1}
+        assert AnthropicClient._merge_cache_usage(usage, 100, 20) == (100, 20)
+
+    def test_none_values_ignored(self):
+        usage = {"cache_read_input_tokens": None, "cache_creation_input_tokens": None}
+        assert AnthropicClient._merge_cache_usage(usage, 5, 6) == (5, 6)
+
+    def test_zero_values_do_not_reset_counters(self):
+        usage = {"cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+        assert AnthropicClient._merge_cache_usage(usage, 42, 43) == (42, 43)
+
+    def test_returns_tuple_of_ints(self):
+        result = AnthropicClient._merge_cache_usage(
+            {"cache_read_input_tokens": 4, "cache_creation_input_tokens": 2}, 1, 1
+        )
+        assert isinstance(result, tuple)
+        assert result == (4, 2)
+
+
+class TestAnthropicClientPromptCaching:
+    def test_chat_single_system_string_gets_cache_control(self):
+        client = AnthropicClient(api_key="sk-ant-test")
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {"content": [], "usage": {}}
+        mock_resp.status_code = 200
+        messages = [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "Hi"},
+        ]
+        with patch(
+            "tiz.inference_clients.requests.post", return_value=mock_resp
+        ) as mock_post:
+            client.chat(messages, stream=False)
+        assert mock_post.call_count == 1
+        json_data = mock_post.call_args.kwargs["json"]
+        assert json_data["system"] == [
+            {
+                "type": "text",
+                "text": "You are a helpful assistant.",
+                "cache_control": {"type": "ephemeral"},
+            }
+        ]
+        assert json_data["messages"] == [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Hi",
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+            }
+        ]
+
+    def test_chat_system_tools_and_tail_are_marked(self):
+        client = AnthropicClient(api_key="sk-ant-test")
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {"content": [], "usage": {}}
+        mock_resp.status_code = 200
+        tools = [
+            {
+                "type": "function",
+                "function": {"name": "a", "description": "", "parameters": {}},
+            },
+            {
+                "type": "function",
+                "function": {"name": "b", "description": "", "parameters": {}},
+            },
+        ]
+        messages = [
+            {"role": "system", "content": "Sys"},
+            {"role": "user", "content": "Run it"},
+            {
+                "role": "assistant",
+                "content": "Ok",
+                "tool_calls": [
+                    {
+                        "id": "tu_1",
+                        "type": "function",
+                        "function": {"name": "a", "arguments": "{}"},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "tu_1", "content": "result"},
+        ]
+        with patch(
+            "tiz.inference_clients.requests.post", return_value=mock_resp
+        ) as mock_post:
+            client.chat(messages, sampling_params={"tools": tools}, stream=False)
+        assert mock_post.call_count == 1
+        json_data = mock_post.call_args.kwargs["json"]
+        assert json_data["system"][0]["cache_control"] == {"type": "ephemeral"}
+        assert "cache_control" not in json_data["tools"][0]
+        assert json_data["tools"][1]["cache_control"] == {"type": "ephemeral"}
+        assert json_data["messages"][0] == {"role": "user", "content": "Run it"}
+        assert "cache_control" not in json_data["messages"][1]["content"][1]
+        assert json_data["messages"][2]["content"][0] == {
+            "type": "tool_result",
+            "tool_use_id": "tu_1",
+            "content": "result",
+            "cache_control": {"type": "ephemeral"},
+        }
+
+    def test_chat_stream_marks_cache_breakpoints(self):
+        client = AnthropicClient(api_key="sk-ant-test")
+        mock_resp = MagicMock()
+        mock_resp.iter_lines.return_value = [
+            b"event: message_start",
+            b'data: {"type": "message_start", "message": {"usage": {"input_tokens": 1}}}',
+            b"",
+            b"event: message_stop",
+            b'data: {"type": "message_stop"}',
+            b"",
+        ]
+        mock_resp.status_code = 200
+        mock_resp.__enter__ = MagicMock(return_value=mock_resp)
+        mock_resp.__exit__ = MagicMock(return_value=False)
+        messages = [
+            {"role": "system", "content": "Sys"},
+            {"role": "user", "content": "Hi"},
+        ]
+        with patch(
+            "tiz.inference_clients.requests.post", return_value=mock_resp
+        ) as mock_post:
+            result = client.chat(messages, stream=True)
+        assert mock_post.call_count == 1
+        json_data = mock_post.call_args.kwargs["json"]
+        assert json_data["stream"] is True
+        assert json_data["system"][0]["cache_control"] == {"type": "ephemeral"}
+        assert json_data["messages"][0]["content"][0]["cache_control"] == {
+            "type": "ephemeral"
+        }
+        assert result["usage"] == {
+            "prompt_tokens": 1,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
+        }
+
+
+class TestAnthropicClientCacheUsageReporting:
+    def test_build_result_reports_cache_usage(self):
+        client = AnthropicClient(api_key="sk-ant-test")
+        api_result = {
+            "content": [{"type": "text", "text": "Hi"}],
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "cache_creation_input_tokens": 100,
+                "cache_read_input_tokens": 2000,
+            },
+            "model": "claude-sonnet-5",
+        }
+        result = client._build_result(api_result, {"model": "claude-sonnet-5"})
+        assert result["usage"] == {
+            "prompt_tokens": 2110,
+            "completion_tokens": 5,
+            "cached_tokens": 2000,
+            "cache_write_tokens": 100,
+        }
+
+    def test_build_result_no_usage_key(self):
+        client = AnthropicClient(api_key="sk-ant-test")
+        result = client._build_result({"content": []}, {"model": "m"})
+        assert result["usage"] == {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
+        }
+
+    def test_build_result_none_cache_counters(self):
+        client = AnthropicClient(api_key="sk-ant-test")
+        api_result = {
+            "content": [],
+            "usage": {
+                "input_tokens": 3,
+                "output_tokens": 1,
+                "cache_creation_input_tokens": None,
+                "cache_read_input_tokens": None,
+            },
+        }
+        result = client._build_result(api_result, {})
+        assert result["usage"] == {
+            "prompt_tokens": 3,
+            "completion_tokens": 1,
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
+        }
+
+    def test_chat_non_stream_reports_cache_usage(self):
+        client = AnthropicClient(api_key="sk-ant-test")
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {
+            "content": [{"type": "text", "text": "Hi"}],
+            "usage": {
+                "input_tokens": 7,
+                "output_tokens": 2,
+                "cache_creation_input_tokens": 50,
+                "cache_read_input_tokens": 500,
+            },
+        }
+        mock_resp.status_code = 200
+        with patch(
+            "tiz.inference_clients.requests.post", return_value=mock_resp
+        ) as mock_post:
+            result = client.chat([{"role": "user", "content": "Hi"}], stream=False)
+        assert mock_post.call_count == 1
+        assert result["usage"] == {
+            "prompt_tokens": 557,
+            "completion_tokens": 2,
+            "cached_tokens": 500,
+            "cache_write_tokens": 50,
+        }
+
+    def test_chat_stream_reports_cache_usage_from_message_start(self):
+        client = AnthropicClient(api_key="sk-ant-test")
+        mock_resp = MagicMock()
+        mock_resp.iter_lines.return_value = [
+            b"event: message_start",
+            b'data: {"type": "message_start", "message": {"usage": {"input_tokens": 8, "output_tokens": 0, "cache_creation_input_tokens": 30, "cache_read_input_tokens": 300}}}',
+            b"",
+            b"event: message_delta",
+            b'data: {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 4}}',
+            b"",
+            b"event: message_stop",
+            b'data: {"type": "message_stop"}',
+            b"",
+        ]
+        mock_resp.status_code = 200
+        mock_resp.__enter__ = MagicMock(return_value=mock_resp)
+        mock_resp.__exit__ = MagicMock(return_value=False)
+        with patch(
+            "tiz.inference_clients.requests.post", return_value=mock_resp
+        ) as mock_post:
+            result = client.chat([{"role": "user", "content": "Hi"}], stream=True)
+        assert mock_post.call_count == 1
+        assert result["usage"] == {
+            "prompt_tokens": 338,
+            "completion_tokens": 4,
+            "cached_tokens": 300,
+            "cache_write_tokens": 30,
+        }
+
+    def test_chat_stream_cache_usage_from_message_delta(self):
+        client = AnthropicClient(api_key="sk-ant-test")
+        mock_resp = MagicMock()
+        mock_resp.iter_lines.return_value = [
+            b"event: message_start",
+            b'data: {"type": "message_start", "message": {"usage": {"input_tokens": 8}}}',
+            b"",
+            b"event: message_delta",
+            b'data: {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 4, "cache_creation_input_tokens": 12, "cache_read_input_tokens": 120}}',
+            b"",
+            b"event: message_stop",
+            b'data: {"type": "message_stop"}',
+            b"",
+        ]
+        mock_resp.status_code = 200
+        mock_resp.__enter__ = MagicMock(return_value=mock_resp)
+        mock_resp.__exit__ = MagicMock(return_value=False)
+        with patch(
+            "tiz.inference_clients.requests.post", return_value=mock_resp
+        ) as mock_post:
+            result = client.chat([{"role": "user", "content": "Hi"}], stream=True)
+        assert mock_post.call_count == 1
+        assert result["usage"] == {
+            "prompt_tokens": 140,
+            "completion_tokens": 4,
+            "cached_tokens": 120,
+            "cache_write_tokens": 12,
+        }
+
+    def test_chat_stream_message_delta_zero_does_not_reset(self):
+        client = AnthropicClient(api_key="sk-ant-test")
+        mock_resp = MagicMock()
+        mock_resp.iter_lines.return_value = [
+            b"event: message_start",
+            b'data: {"type": "message_start", "message": {"usage": {"input_tokens": 1, "cache_creation_input_tokens": 9, "cache_read_input_tokens": 90}}}',
+            b"",
+            b"event: message_delta",
+            b'data: {"type": "message_delta", "usage": {"output_tokens": 2, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}}',
+            b"",
+            b"event: message_stop",
+            b'data: {"type": "message_stop"}',
+            b"",
+        ]
+        mock_resp.status_code = 200
+        mock_resp.__enter__ = MagicMock(return_value=mock_resp)
+        mock_resp.__exit__ = MagicMock(return_value=False)
+        with patch("tiz.inference_clients.requests.post", return_value=mock_resp):
+            result = client.chat([{"role": "user", "content": "Hi"}], stream=True)
+        assert result["usage"] == {
+            "prompt_tokens": 100,
+            "completion_tokens": 2,
+            "cached_tokens": 90,
+            "cache_write_tokens": 9,
+        }
+
+    def test_build_result_none_input_tokens(self):
+        client = AnthropicClient(api_key="sk-ant-test")
+        api_result = {
+            "content": [],
+            "usage": {
+                "input_tokens": None,
+                "output_tokens": 1,
+                "cache_creation_input_tokens": 5,
+            },
+        }
+        result = client._build_result(api_result, {})
+        assert result["usage"] == {
+            "prompt_tokens": 5,
+            "completion_tokens": 1,
+            "cached_tokens": 0,
+            "cache_write_tokens": 5,
+        }
+
+    def test_chat_stream_message_start_without_input_tokens(self):
+        client = AnthropicClient(api_key="sk-ant-test")
+        mock_resp = MagicMock()
+        mock_resp.iter_lines.return_value = [
+            b"event: message_start",
+            b'data: {"type": "message_start", "message": {"usage": {"cache_read_input_tokens": 40}}}',
+            b"",
+            b"event: message_stop",
+            b'data: {"type": "message_stop"}',
+            b"",
+        ]
+        mock_resp.status_code = 200
+        mock_resp.__enter__ = MagicMock(return_value=mock_resp)
+        mock_resp.__exit__ = MagicMock(return_value=False)
+        with patch("tiz.inference_clients.requests.post", return_value=mock_resp):
+            result = client.chat([{"role": "user", "content": "Hi"}], stream=True)
+        assert result["usage"] == {
+            "prompt_tokens": 40,
+            "completion_tokens": 0,
+            "cached_tokens": 40,
+            "cache_write_tokens": 0,
+        }

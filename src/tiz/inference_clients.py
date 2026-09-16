@@ -1201,9 +1201,13 @@ class AnthropicClient(InferenceClient):
     thinking/reasoning content, and tool use.
 
     * Token counting uses a heuristic (no standalone endpoint).
+    * Prompt caching is enabled by attaching ephemeral cache breakpoints to
+      the system prompt, the tool definitions and the conversation tail.
     """
 
     BASE_URL = "https://api.anthropic.com"
+
+    CACHE_CONTROL: dict[str, str] = {"type": "ephemeral"}
 
     def __init__(
         self,
@@ -1300,6 +1304,69 @@ class AnthropicClient(InferenceClient):
                     }
                 )
         return result
+
+    @classmethod
+    def _mark_cache_breakpoint(cls, block: dict[str, Any]) -> None:
+        """Attach an ephemeral cache breakpoint to a content/tool block."""
+        block["cache_control"] = dict(cls.CACHE_CONTROL)
+
+    @classmethod
+    def _apply_cache_control(cls, data: dict[str, Any]) -> None:
+        """Attach prompt-cache breakpoints to an Anthropic request payload.
+
+        Anthropic caches everything up to a ``cache_control`` breakpoint and
+        bills cache reads far below the regular input price, so marking the
+        prefix that stays stable across turns (system prompt, tool
+        definitions) plus the tail of the conversation avoids re-paying full
+        input price for the whole history on every turn.
+        """
+        system = data.get("system")
+        if isinstance(system, str):
+            data["system"] = [
+                {
+                    "type": "text",
+                    "text": system,
+                    "cache_control": dict(cls.CACHE_CONTROL),
+                }
+            ]
+        elif isinstance(system, list) and system:
+            cls._mark_cache_breakpoint(system[-1])
+
+        tools = data.get("tools")
+        if isinstance(tools, list) and tools:
+            cls._mark_cache_breakpoint(tools[-1])
+
+        messages = data.get("messages")
+        if not isinstance(messages, list) or not messages:
+            return
+        last_msg = messages[-1]
+        content = last_msg.get("content")
+        if isinstance(content, list) and content:
+            cls._mark_cache_breakpoint(content[-1])
+        elif isinstance(content, str) and content:
+            last_msg["content"] = [
+                {
+                    "type": "text",
+                    "text": content,
+                    "cache_control": dict(cls.CACHE_CONTROL),
+                }
+            ]
+
+    @staticmethod
+    def _merge_cache_usage(
+        usage: dict[str, Any], cached_tokens: int, cache_write_tokens: int
+    ) -> tuple[int, int]:
+        """Update running cache counters from a stream ``usage`` payload.
+
+        Anthropic reports cumulative counters in ``message_start`` and, on
+        newer API versions, again in ``message_delta``; taking the maximum
+        keeps the values monotonic whichever shape is received.
+        """
+        cached_tokens = max(cached_tokens, usage.get("cache_read_input_tokens") or 0)
+        cache_write_tokens = max(
+            cache_write_tokens, usage.get("cache_creation_input_tokens") or 0
+        )
+        return cached_tokens, cache_write_tokens
 
     def _convert_messages(
         self, messages: list[dict[str, Any]]
@@ -1476,6 +1543,8 @@ class AnthropicClient(InferenceClient):
 
         data.update(merged_params)
 
+        self._apply_cache_control(data)
+
         if stream:
             data["stream"] = True
             if update_callback is None:
@@ -1552,6 +1621,8 @@ class AnthropicClient(InferenceClient):
         thinking_content = ""
         input_tokens = 0
         output_tokens = 0
+        cached_tokens = 0
+        cache_write_tokens = 0
 
         while True:
             try:
@@ -1569,8 +1640,11 @@ class AnthropicClient(InferenceClient):
                     if event_type == "message_start":
                         msg = event.get("message", {})
                         usage = msg.get("usage", {})
-                        input_tokens = usage.get("input_tokens", 0)
+                        input_tokens = usage.get("input_tokens") or 0
                         output_tokens = usage.get("output_tokens", 0)
+                        cached_tokens, cache_write_tokens = self._merge_cache_usage(
+                            usage, cached_tokens, cache_write_tokens
+                        )
                     elif event_type == "content_block_start":
                         block = event.get("content_block", {})
                         content_blocks.append(block)
@@ -1650,6 +1724,9 @@ class AnthropicClient(InferenceClient):
                     elif event_type == "message_delta":
                         usage = event.get("usage", {})
                         output_tokens = usage.get("output_tokens", output_tokens)
+                        cached_tokens, cache_write_tokens = self._merge_cache_usage(
+                            usage, cached_tokens, cache_write_tokens
+                        )
                     elif event_type == "message_stop":
                         break
 
@@ -1719,10 +1796,10 @@ class AnthropicClient(InferenceClient):
                 }
             ],
             "usage": {
-                "prompt_tokens": input_tokens,
+                "prompt_tokens": input_tokens + cached_tokens + cache_write_tokens,
                 "completion_tokens": output_tokens,
-                "cached_tokens": 0,
-                "cache_write_tokens": 0,
+                "cached_tokens": cached_tokens,
+                "cache_write_tokens": cache_write_tokens,
             },
             "timings": {
                 "prompt_time": prompt_time,
@@ -1774,6 +1851,8 @@ class AnthropicClient(InferenceClient):
                 )
 
         usage = api_result.get("usage", {})
+        cached_tokens = usage.get("cache_read_input_tokens") or 0
+        cache_write_tokens = usage.get("cache_creation_input_tokens") or 0
         result: dict[str, Any] = {
             "choices": [
                 {
@@ -1785,10 +1864,12 @@ class AnthropicClient(InferenceClient):
                 }
             ],
             "usage": {
-                "prompt_tokens": usage.get("input_tokens", 0),
+                "prompt_tokens": (usage.get("input_tokens") or 0)
+                + cached_tokens
+                + cache_write_tokens,
                 "completion_tokens": usage.get("output_tokens", 0),
-                "cached_tokens": 0,
-                "cache_write_tokens": 0,
+                "cached_tokens": cached_tokens,
+                "cache_write_tokens": cache_write_tokens,
             },
             "timings": {"prompt_time": 0, "completion_time": 0},
             "model": api_result.get("model", request_data.get("model", "")),
