@@ -733,9 +733,89 @@ class TestChatStream:
         mock_resp.__exit__ = MagicMock(return_value=False)
         with (
             patch("tiz.inference_clients.requests.post", return_value=mock_resp),
-            pytest.raises(RuntimeError, match="Stream ended without finish_reason"),
+            patch("time.sleep"),
+            pytest.raises(
+                RuntimeError,
+                match="Stream failed after 3 retries: Stream ended without finish_reason",
+            ),
         ):
             client._chat_stream({"model": "test"}, callback)
+
+    def test_stream_without_finish_reason_retries_then_succeeds(self):
+        client = LlamaCpp()
+        callback_calls = []
+
+        def callback(chunk, _subtask_name=None):
+            callback_calls.append(chunk)
+
+        def _make_resp(lines):
+            resp = MagicMock()
+            resp.iter_lines.return_value = lines
+            resp.headers = {"Content-Type": "application/json"}
+            resp.json.return_value = {}
+            resp.__enter__ = MagicMock(return_value=resp)
+            resp.__exit__ = MagicMock(return_value=False)
+            return resp
+
+        truncated_resp = _make_resp(
+            [
+                b'data: {"choices": [{"delta": {"content": "hi"}, "finish_reason": null}]}',
+            ]
+        )
+        good_resp = _make_resp(
+            [
+                b'data: {"choices": [{"delta": {"content": "hi"}, "finish_reason": null}]}',
+                b'data: {"choices": [{"finish_reason": "stop"}], "timings": {}}',
+            ]
+        )
+
+        with (
+            patch(
+                "tiz.inference_clients.requests.post",
+                side_effect=[truncated_resp, good_resp],
+            ) as mock_post,
+            patch("time.sleep") as mock_sleep,
+        ):
+            result = client._chat_stream({"model": "test"}, callback, max_retries=3)
+
+        assert mock_post.call_count == 2
+        assert mock_sleep.call_count == 1
+        assert 0 < mock_sleep.call_args.args[0] <= 3.0
+        first_kwargs = mock_post.call_args_list[0].kwargs
+        second_kwargs = mock_post.call_args_list[1].kwargs
+        assert first_kwargs["json"] == {
+            "model": "test",
+            "stream": True,
+            "return_progress": True,
+        }
+        assert second_kwargs["json"] == first_kwargs["json"]
+        assert result == {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "hihi",
+                        "reasoning_content": "",
+                    }
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "cached_tokens": 0,
+                "cache_write_tokens": 0,
+            },
+            "timings": {"prompt_time": 0.0, "completion_time": 0.0},
+            "model": "test",
+            "provider": "LlamaCpp/http://127.0.0.1:8080",
+        }
+        assert len(callback_calls) == 2
+        assert callback_calls[0] == {
+            "delta": {"content": "hi"},
+            "delta_type": "content",
+            "prompt_progress": None,
+        }
+        assert callback_calls[1] == callback_calls[0]
 
     def test_stream_uses_message_timeout(self):
         client = LlamaCpp(message_timeout=300.0)

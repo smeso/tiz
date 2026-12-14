@@ -561,6 +561,40 @@ class OpenAICompatibleClient(InferenceClient):
             raise RuntimeError(f"LLM error: {msg}")
         return False, retries
 
+    def _stream_retry_outcome(
+        self,
+        retries: int,
+        max_retries: int,
+        content: str,
+        reasoning: str,
+        reason: str,
+    ) -> _StreamOutcome:
+        """Build the outcome for a failed stream, retrying until exhausted.
+
+        The whole request is re-sent by ``_chat_stream`` on the next attempt,
+        so *content* and *reasoning* carry whatever partial output should be
+        kept.  *reason* describes the failure for the error raised once
+        *max_retries* is exceeded.
+        """
+        retries += 1
+        if retries > max_retries:
+            return _StreamOutcome(
+                status=StreamStatus.ERROR,
+                error=RuntimeError(
+                    f"Stream failed after {max_retries} retries: {reason}"
+                ),
+                content=content,
+                reasoning=reasoning,
+                retries=retries,
+            )
+        time.sleep(self._backoff_delay(retries))
+        return _StreamOutcome(
+            status=StreamStatus.RETRY,
+            content=content,
+            reasoning=reasoning,
+            retries=retries,
+        )
+
     def _should_stop_streaming(self, msg: dict[str, Any]) -> bool:
         return bool(msg.get("done"))
 
@@ -666,24 +700,8 @@ class OpenAICompatibleClient(InferenceClient):
                                 has_usage_or_timings = True
                                 processing_active = False
             except requests.exceptions.ChunkedEncodingError:
-                retries += 1
-                if retries > max_retries:
-                    return _StreamOutcome(
-                        status=StreamStatus.ERROR,
-                        error=RuntimeError(
-                            f"Stream failed after {max_retries} retries: ChunkedEncodingError"
-                        ),
-                        content=content,
-                        reasoning=reasoning,
-                        retries=retries,
-                    )
-                backoff = self._backoff_delay(retries)
-                time.sleep(backoff)
-                return _StreamOutcome(
-                    status=StreamStatus.RETRY,
-                    content=content,
-                    reasoning=reasoning,
-                    retries=retries,
+                return self._stream_retry_outcome(
+                    retries, max_retries, content, reasoning, "ChunkedEncodingError"
                 )
 
         if should_retry:
@@ -696,12 +714,12 @@ class OpenAICompatibleClient(InferenceClient):
 
         success = done_detected or has_usage_or_timings or finish_reason
         if not success:
-            return _StreamOutcome(
-                status=StreamStatus.ERROR,
-                error=RuntimeError("Stream ended without finish_reason"),
-                content=content,
-                reasoning=reasoning,
-                retries=retries,
+            return self._stream_retry_outcome(
+                retries,
+                max_retries,
+                content,
+                reasoning,
+                "Stream ended without finish_reason",
             )
 
         return _StreamOutcome(
