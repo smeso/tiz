@@ -1,0 +1,44 @@
+FROM tiz-worker-cpp
+
+USER root
+
+# Build with clang using: make LLVM=-20
+# gcc-multilib Conflicts with the cross toolchains (gcc-13-<triple> declares
+# "Conflicts: gcc-multilib"), so use the versioned package for -m32 support.
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y \
+        bc bison flex cpio kmod rsync fakeroot \
+        libelf-dev libssl-dev libncurses-dev libfdt-dev \
+        dwarves zstd lz4 xz-utils bzip2 lzop \
+        device-tree-compiler u-boot-tools sparse coccinelle \
+        universal-ctags cscope gdb git-email b4 quilt \
+        clang-20 lld-20 llvm-20 llvm-20-tools \
+        graphviz imagemagick \
+        linux-tools-common trace-cmd bpftrace bpfcc-tools \
+        libbpf-dev libtraceevent-dev libtracefs-dev libcap-dev \
+        libnuma-dev libmnl-dev liburing-dev libpci-dev \
+        libslang2-dev libperl-dev libunwind-dev libdw-dev \
+        python3-dev python3-docutils python3-pyelftools \
+        python3-jsonschema python3-yaml python3-sphinx \
+        python3-sphinx-rtd-theme latexmk texlive-latex-recommended \
+        texlive-fonts-recommended texlive-latex-extra dvipng \
+        qemu-system-x86 qemu-system-arm qemu-system-misc \
+        qemu-user-static ovmf ipxe-qemu \
+        e2fsprogs dosfstools mtools squashfs-tools busybox-static \
+        iw iproute2 ethtool net-tools tcpdump \
+        gcc-13-multilib libc6-dev-i386 \
+        gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+        gcc-arm-linux-gnueabihf libc6-dev-armhf-cross \
+        gcc-riscv64-linux-gnu libc6-dev-riscv64-cross \
+        gcc-powerpc64le-linux-gnu libc6-dev-ppc64el-cross \
+        gcc-s390x-linux-gnu libc6-dev-s390x-cross && \
+    echo ". /home/ubuntu/.cargo/env" >> /etc/bash.bashrc && \
+    echo "tiz-worker-kernel" > /etc/debian_chroot
+
+USER ubuntu
+
+# Rust for Linux: rust-src, clippy and rustfmt are required by the build.
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && \
+    . "/home/ubuntu/.cargo/env" && \
+    rustup component add rust-src clippy rustfmt && \
+    cargo install bindgen-cli
