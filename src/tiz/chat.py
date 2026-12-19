@@ -25,6 +25,61 @@ from tiz.tools.base import Tool
 
 logger = get_logger(__name__)
 
+SUMMARIZER_SYS_PROMPT = (
+    "You are a summarizer subtask. You receive LLM "
+    "conversations in JSON and you have to summarize them "
+    "to optimize context usage.\n"
+    "You should paraphrase text and cut command output. "
+    "Do not summarize command output or code, you can only cut "
+    "it or remove parts, but do not replace them.\n"
+    "You should instead replace normal text with more "
+    "concise sentences without repetitions, dropping "
+    "anything that is not very important and rewriting "
+    "important things to use less tokens."
+)
+"""System prompt of the subtask that summarizes older messages."""
+
+SUMMARIZER_INPUT_RATIO = 0.5
+"""Fraction of the context window the summarizer input may use.
+
+The summarizer request carries a large part of the conversation, so it
+needs to be kept well below the limit: token counting is only an
+approximation and the summarizer also needs room for its own reply.
+"""
+
+MAX_COMPRESSIONS = 3
+"""Maximum number of proactive compressions before a request is sent."""
+
+MAX_OVERFLOW_RECOVERIES = 3
+"""Maximum number of compression retries after a too-long-prompt error."""
+
+MIN_MESSAGES_TO_COMPRESS = 4
+"""Minimum conversation length for compression to be possible."""
+
+MAX_SUMMARIZER_ATTEMPTS = 3
+"""Maximum number of summarizer calls with a progressively smaller input."""
+
+MAX_CHARS_PER_TOKEN = 4
+"""Characters per token assumed when capping the summarizer payload.
+
+Only used to bound the payload before asking the client for a token count,
+so that a huge one (inline base64 media, giant tool output) is never sent
+to a counting endpoint as is.
+"""
+
+
+def _zero_usage() -> dict[str, Any]:
+    """Return a compression usage dict with all counters set to zero."""
+    return {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "prompt_time": 0,
+        "completion_time": 0,
+        "cost": 0,
+    }
+
 
 class Chat:
     """Manages a chat session with the LLM, including tool execution.
@@ -50,6 +105,7 @@ class Chat:
         | None = None,
         tools_confirmations: dict[str, list[ConfirmationSpec]] | None = None,
         subtask_name: str | None = None,
+        compressible: bool = True,
     ) -> None:
         """Initialize a Chat session.
 
@@ -68,6 +124,9 @@ class Chat:
             tools_confirmations: Optional dict mapping tool names to lists of
                 ConfirmationSpec that require user confirmation before execution.
             subtask_name: Optional name of the subtask requesting confirmation.
+            compressible: Whether the conversation may be compressed before
+                being sent. Disabled for the summarizer subtask, whose input
+                is already sized to fit.
         """
         self.client = client
         self.sys_prompt = sys_prompt
@@ -98,6 +157,7 @@ class Chat:
         if not 0 < ctx_ratio <= 1:
             raise ValueError(f"ctx_ratio must be in (0, 1], got {ctx_ratio}")
         self.ctx_ratio = ctx_ratio
+        self.compressible = compressible
         self._current_tool_calls: dict[int, list[dict[str, Any]]] = {}
 
     def reset_usage(self) -> None:
@@ -632,70 +692,207 @@ class Chat:
                 return True
         return False
 
+    def _ensure_ctx_size(self) -> int:
+        """Return the model context size, querying the client on first use.
+
+        Returns:
+            The context window size in tokens.
+        """
+        if self.ctx_size is None:
+            self.ctx_size = self.client.get_context_size()
+        return self.ctx_size
+
+    def _count_summarizer_tokens(self, payload: str) -> int:
+        """Count the tokens of the summarizer request carrying *payload*.
+
+        Args:
+            payload: The JSON string sent to the summarizer as a user message.
+
+        Returns:
+            The estimated number of input tokens of the summarizer request.
+        """
+        return self.client.count_tokens(
+            [
+                {"role": "system", "content": SUMMARIZER_SYS_PROMPT},
+                {"role": "user", "content": payload},
+            ]
+        )
+
+    @staticmethod
+    def _shrink_message(msg: dict[str, Any]) -> bool:
+        """Halve the content of *msg* in place.
+
+        Args:
+            msg: The message whose content should be shrunk.
+
+        Returns:
+            True if the content was shrunk, False if it cannot shrink any
+            further and the message should be dropped.
+        """
+        content = msg.get("content")
+        if not isinstance(content, (str, list)):
+            return False
+        new_size = len(content) // 2
+        if new_size < 1:
+            return False
+        msg["content"] = content[:new_size]
+        return True
+
+    @staticmethod
+    def _trim_messages(
+        messages: list[dict[str, Any]], target_len: int
+    ) -> list[dict[str, Any]]:
+        """Trim *messages* so their JSON serialization is at most *target_len*.
+
+        The biggest message is halved first, so that a single huge message
+        (a tool output, an inline image) is cut down before smaller ones. A
+        message that cannot be shrunk any further is dropped.
+
+        Args:
+            messages: The conversation messages to trim.
+            target_len: Maximum length of the JSON serialized messages.
+
+        Returns:
+            The trimmed messages, possibly empty.
+        """
+        msgs = [dict(m) for m in messages]
+        sizes = [len(json.dumps(m)) for m in msgs]
+        total = sum(sizes)
+        while msgs and total > target_len:
+            idx = max(range(len(msgs)), key=sizes.__getitem__)
+            total -= sizes[idx]
+            if Chat._shrink_message(msgs[idx]):
+                sizes[idx] = len(json.dumps(msgs[idx]))
+                total += sizes[idx]
+            else:
+                msgs.pop(idx)
+                sizes.pop(idx)
+        return msgs
+
+    def _fit_summarizer_input(
+        self, messages: list[dict[str, Any]], budget: int, max_len: int
+    ) -> str:
+        """Serialize *messages* so that the summarizer request fits *budget*.
+
+        The messages being compressed are serialized into a single JSON
+        string, which can exceed the context window when a few of them are
+        very big (huge tool outputs, inline base64 media). The payload is
+        first capped to *max_len* characters and then, if the client counts
+        more tokens than the budget, scaled down proportionally.
+
+        Args:
+            messages: The conversation messages to summarize.
+            budget: Maximum number of input tokens for the summarizer request.
+            max_len: Maximum length of the JSON serialized messages.
+
+        Returns:
+            The JSON string to send to the summarizer, or an empty string if
+            not even a single message fits.
+        """
+        msgs = self._trim_messages(messages, max_len)
+        if not msgs:
+            return ""
+        payload = json.dumps(msgs)
+        count = self._count_summarizer_tokens(payload)
+        if count <= budget:
+            return payload
+        msgs = self._trim_messages(msgs, len(payload) * budget // count)
+        return json.dumps(msgs) if msgs else ""
+
+    def _summarize(self, messages: list[dict[str, Any]]) -> dict[str, Any] | None:
+        """Summarize *messages* with a summarizer subtask.
+
+        The payload is shrunk further and retried when the backend still
+        rejects it as too long. That happens because the token count is only
+        an estimate of the real tokenizer, so the effective size of the
+        payload is halved on every rejection.
+
+        Args:
+            messages: The conversation messages to summarize.
+
+        Returns:
+            The summarizer subtask result, or None if the messages cannot be
+            summarized at all.
+        """
+        budget = max(1, int(self._ensure_ctx_size() * SUMMARIZER_INPUT_RATIO))
+        max_len = budget * MAX_CHARS_PER_TOKEN
+        for _ in range(MAX_SUMMARIZER_ATTEMPTS):
+            payload = self._fit_summarizer_input(messages, budget, max_len)
+            if not payload:
+                return None
+            sub_task = Chat(
+                client=self.client,
+                sys_prompt=SUMMARIZER_SYS_PROMPT,
+                compressible=False,
+            )
+            try:
+                return sub_task.send_message(payload)
+            except requests.exceptions.HTTPError as exc:
+                if not is_prompt_too_long_error(exc):
+                    raise
+                logger.warning(
+                    "Summarizer prompt exceeds the model context window, "
+                    "retrying with a smaller one"
+                )
+                budget = max(1, budget // 2)
+                max_len = max(1, min(max_len, len(payload)) // 2)
+        return None
+
     def compress_context(self) -> dict[str, Any]:
         """Compress the conversation context to fit within the token limit.
 
         Summarizes the first half of the conversation (excluding the
-        first 2 messages) to reduce token count.
+        first 2 messages) to reduce token count. If those messages cannot be
+        summarized because they are too big for the backend, they are dropped.
 
         Returns:
             Usage information from the compression request.
         """
-        if len(self.conv) < 4:
-            return {
-                "prompt_tokens": 0,
-                "completion_tokens": 0,
-                "cached_tokens": 0,
-                "cache_write_tokens": 0,
-                "prompt_time": 0,
-                "completion_time": 0,
-                "cost": 0,
-            }
+        if len(self.conv) < MIN_MESSAGES_TO_COMPRESS:
+            return _zero_usage()
 
         new_conv_prefix = self.conv[:2]
         i = (len(self.conv) - 2) // 2
-        to_compress = json.dumps(self.conv[2 : 2 + i])
+        remaining = self._valid_tail(self.conv[2 + i :])
 
-        sub_task = Chat(
-            client=self.client,
-            sys_prompt=(
-                "You are a summarizer subtask. You receive LLM "
-                "conversations in JSON and you have to summarize them "
-                "to optimize context usage.\n"
-                "You should paraphrase text and cut command output. "
-                "Do not summarize command output or code, you can only cut "
-                "it or remove parts, but do not replace them.\n"
-                "You should instead replace normal text with more "
-                "concise sentences without repetitions, dropping "
-                "anything that is not very important and rewriting "
-                "important things to use less tokens."
-            ),
-        )
-        summary = sub_task.send_message(to_compress)
+        summary = self._summarize(self.conv[2 : 2 + i])
+        if summary is None:
+            logger.warning(
+                "Dropping %d messages that cannot be summarized",
+                i,
+            )
+            content = f"[Context compressed: {i} previous messages dropped]"
+            usage = _zero_usage()
+        else:
+            content = (
+                f"[Context compressed: {i} previous messages "
+                f"summarized]\n{summary['message']}"
+            )
+            usage = {key: summary.get(key, 0) for key in _zero_usage()}
 
         self.conv = (
-            new_conv_prefix
-            + [
-                {
-                    "role": "system",
-                    "content": (
-                        f"[Context compressed: {i} previous messages "
-                        f"summarized]\n{summary['message']}"
-                    ),
-                }
-            ]
-            + self.conv[2 + i :]
+            new_conv_prefix + [{"role": "system", "content": content}] + remaining
         )
+        return usage
 
-        return {
-            "prompt_tokens": summary.get("prompt_tokens", 0),
-            "completion_tokens": summary.get("completion_tokens", 0),
-            "cached_tokens": summary.get("cached_tokens", 0),
-            "cache_write_tokens": summary.get("cache_write_tokens", 0),
-            "prompt_time": summary.get("prompt_time", 0),
-            "completion_time": summary.get("completion_time", 0),
-            "cost": summary.get("cost", 0),
-        }
+    @staticmethod
+    def _valid_tail(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Drop leading tool messages whose tool call is gone.
+
+        Compression can cut between an assistant message carrying tool calls
+        and the tool messages answering them. Backends reject such an orphan
+        tool message, so the leading ones must be discarded.
+
+        Args:
+            messages: The messages following the compressed block.
+
+        Returns:
+            The messages, without the leading orphan tool messages.
+        """
+        start = 0
+        while start < len(messages) and messages[start]["role"] == "tool":
+            start += 1
+        return messages[start:]
 
     def _compress_once(self, compression_usage: dict[str, Any]) -> None:
         """Compress the context once, accumulating the usage.
@@ -706,6 +903,46 @@ class Chat:
         cu = self.compress_context()
         for key in compression_usage:
             compression_usage[key] += cu.get(key, 0)
+
+    def _compress_to_fit(
+        self,
+        sampling_params: dict[str, Any],
+        ctx_size: int,
+        compression_usage: dict[str, Any],
+    ) -> None:
+        """Compress the conversation until it fits the context window.
+
+        Args:
+            sampling_params: The sampling parameters of the request, so that
+                the token count includes the tool definitions.
+            ctx_size: The model context window size.
+            compression_usage: Running compression usage dict to update.
+        """
+        tcount = self._count_request_tokens(sampling_params)
+        compression_attempts = 0
+        while int(round(ctx_size * self.ctx_ratio)) <= tcount:
+            self._compress_once(compression_usage)
+            new_tcount = self._count_request_tokens(sampling_params)
+            if new_tcount >= tcount:
+                break
+            tcount = new_tcount
+            compression_attempts += 1
+            if compression_attempts >= MAX_COMPRESSIONS:
+                break
+
+    def _count_request_tokens(self, sampling_params: dict[str, Any]) -> int:
+        """Count the tokens of the request that is about to be sent.
+
+        Args:
+            sampling_params: The sampling parameters of the request, so that
+                the token count includes the tool definitions.
+
+        Returns:
+            The estimated number of input tokens.
+        """
+        return self.client.count_tokens(
+            self._build_request_data()["messages"], sampling_params
+        )
 
     def send(self, timeout: float | None = None) -> dict[str, Any]:
         """Send the current conversation to the LLM.
@@ -720,35 +957,15 @@ class Chat:
         Returns:
             The LLM response dict.
         """
-        if self.ctx_size is None:
-            self.ctx_size = self.client.get_context_size()
+        ctx_size = self._ensure_ctx_size()
         sampling_params: dict[str, Any] = {}
         if self.tool_definitions:
             sampling_params["tools"] = self.tool_definitions
-        data = self._build_request_data()
-        tcount = self.client.count_tokens(data["messages"], sampling_params)
 
-        compression_usage: dict[str, Any] = {
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "cached_tokens": 0,
-            "cache_write_tokens": 0,
-            "prompt_time": 0,
-            "completion_time": 0,
-            "cost": 0,
-        }
-        max_compressions = 3
-        compression_attempts = 0
-        while int(round(self.ctx_size * self.ctx_ratio)) <= tcount:
-            self._compress_once(compression_usage)
-            data = self._build_request_data()
-            new_tcount = self.client.count_tokens(data["messages"], sampling_params)
-            if new_tcount >= tcount:
-                break
-            tcount = new_tcount
-            compression_attempts += 1
-            if compression_attempts >= max_compressions:
-                break
+        compression_usage: dict[str, Any] = _zero_usage()
+        if self.compressible:
+            self._compress_to_fit(sampling_params, ctx_size, compression_usage)
+        data = self._build_request_data()
 
         self._current_tool_calls = {}
 
@@ -772,7 +989,6 @@ class Chat:
         else:
             callback = None
 
-        max_overflow_recoveries = 3
         overflow_recoveries = 0
         result: dict[str, Any] = {}
         while True:
@@ -785,20 +1001,21 @@ class Chat:
                     timeout=timeout,
                 )
             except requests.exceptions.HTTPError as exc:
-                if overflow_recoveries >= max_overflow_recoveries:
+                if overflow_recoveries >= MAX_OVERFLOW_RECOVERIES:
                     raise
                 if not is_prompt_too_long_error(exc):
+                    raise
+                if not self.compressible:
                     raise
                 logger.warning(
                     "Prompt exceeds the model context window, forcing compression"
                 )
-                before = self.client.count_tokens(data["messages"], sampling_params)
+                before = self._count_request_tokens(sampling_params)
                 self._compress_once(compression_usage)
-                data = self._build_request_data()
-                tcount = self.client.count_tokens(data["messages"], sampling_params)
-                if tcount >= before:
+                if self._count_request_tokens(sampling_params) >= before:
                     # Compression cannot shrink the prompt any further
                     raise
+                data = self._build_request_data()
                 overflow_recoveries += 1
             else:
                 break

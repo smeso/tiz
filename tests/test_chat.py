@@ -1,6 +1,7 @@
 # mypy: disable-error-code="arg-type"
 """Tests for tiz.chat module."""
 
+import copy
 import json
 import re
 from pathlib import Path
@@ -9,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import requests
 
+from tiz import chat as tiz_chat
 from tiz.audio_inference_clients import AudioInferenceClient
 from tiz.chat import Chat
 from tiz.conversion_sandbox import ConversionSandbox
@@ -2520,6 +2522,373 @@ def test_send_does_not_recover_from_other_errors(status_code, message):
     assert excinfo.value.response.status_code == status_code
     assert client.main_calls == 1
     assert client.compressions == 0
+
+
+# ===========================================================================
+# summarizer payload fitting tests
+# ===========================================================================
+
+
+class _BudgetClient:
+    """Client whose token count is proportional to the payload length."""
+
+    def __init__(self, context_size: int = 1000, chars_per_token: int = 4) -> None:
+        self._context_size = context_size
+        self._chars_per_token = chars_per_token
+        self.chats: list[list] = []
+
+    def get_context_size(self) -> int:
+        return self._context_size
+
+    def count_tokens(self, messages, _sampling_params=None):
+        chars = sum(len(m.get("content") or "") for m in messages)
+        return max(1, chars // self._chars_per_token + len(messages) * 5)
+
+    def input_modes(self) -> list[str]:
+        return ["text"]
+
+    @property
+    def preserve_thinking(self) -> bool:
+        return False
+
+    def chat(self, messages, **_kwargs):
+        self.chats.append(messages)
+        return {"choices": [{"message": {"role": "assistant", "content": "summary"}}]}
+
+
+def test_shrink_message_halves_str_content():
+    msg = {"role": "user", "content": "0123456789"}
+    assert Chat._shrink_message(msg) is True
+    assert msg["content"] == "01234"
+
+
+def test_shrink_message_halves_list_content():
+    msg = {"role": "user", "content": [{"a": 1}, {"b": 2}]}
+    assert Chat._shrink_message(msg) is True
+    assert msg["content"] == [{"a": 1}]
+
+
+@pytest.mark.parametrize(
+    "msg",
+    [
+        {"role": "user", "content": None},
+        {"role": "user"},
+        {"role": "user", "content": ""},
+        {"role": "user", "content": "x"},
+        {"role": "user", "content": []},
+        {"role": "assistant", "content": 42},
+    ],
+)
+def test_shrink_message_cannot_shrink_further(msg):
+    before = copy.deepcopy(msg)
+    assert Chat._shrink_message(msg) is False
+    assert msg == before
+
+
+def test_trim_messages_returns_empty_when_nothing_fits():
+    msgs = [{"role": "user", "content": "x"}]
+    assert Chat._trim_messages(msgs, 0) == []
+
+
+def test_trim_messages_keeps_everything_when_it_already_fits():
+    msgs = [{"role": "user", "content": "abc"}, {"role": "assistant", "content": "d"}]
+    result = Chat._trim_messages(msgs, 10_000)
+    assert result == msgs
+    assert result is not msgs
+
+
+def test_trim_messages_shrinks_the_biggest_message_first():
+    msgs = [
+        {"role": "user", "content": "a" * 10},
+        {"role": "assistant", "content": "b" * 400},
+    ]
+    result = Chat._trim_messages(msgs, 200)
+    assert len(result) == 2
+    assert result[0] == {"role": "user", "content": "a" * 10}
+    assert len(result[1]["content"]) < 400
+
+
+def test_trim_messages_drops_messages_that_cannot_shrink():
+    msgs = [
+        {"role": "user", "content": "x"},
+        {"role": "assistant", "content": "y"},
+    ]
+    assert Chat._trim_messages(msgs, 1) == []
+
+
+def test_trim_messages_does_not_mutate_the_input():
+    msgs = [{"role": "user", "content": "a" * 100}]
+    Chat._trim_messages(msgs, 10)
+    assert msgs == [{"role": "user", "content": "a" * 100}]
+
+
+def test_fit_summarizer_input_returns_empty_when_nothing_fits():
+    client = _BudgetClient()
+    chat = Chat(client)
+    msgs = [{"role": "user", "content": "x"}]
+    assert chat._fit_summarizer_input(msgs, 100, 0) == ""
+
+
+def test_fit_summarizer_input_keeps_payload_that_fits():
+    client = _BudgetClient()
+    chat = Chat(client)
+    msgs = [{"role": "user", "content": "hello"}]
+    payload = chat._fit_summarizer_input(msgs, 10_000, 10_000)
+    assert json.loads(payload) == msgs
+
+
+def test_fit_summarizer_input_scales_payload_down():
+    client = _BudgetClient(context_size=1000, chars_per_token=1)
+    chat = Chat(client)
+    msgs = [
+        {"role": "user", "content": "a" * 4000},
+        {"role": "assistant", "content": "b" * 4000},
+    ]
+    payload = chat._fit_summarizer_input(msgs, 200, 10_000)
+    assert payload
+    assert client.count_tokens([{"role": "user", "content": payload}]) <= 200
+    assert len(payload) < len(json.dumps(msgs))
+
+
+def test_fit_summarizer_input_caps_the_payload_length():
+    client = _BudgetClient()
+    chat = Chat(client)
+    msgs = [{"role": "user", "content": "a" * 10_000}]
+    payload = chat._fit_summarizer_input(msgs, 100_000, 64)
+    assert payload
+    assert len(payload) <= 64
+
+
+def test_fit_summarizer_input_returns_empty_when_scaled_payload_is_empty():
+    class HugeTokenClient(_BudgetClient):
+        def count_tokens(self, messages, _sampling_params=None):
+            chars = sum(len(m.get("content") or "") for m in messages)
+            return chars * 1000 or 1
+
+    client = HugeTokenClient()
+    chat = Chat(client)
+    msgs = [{"role": "user", "content": "a" * 100_000}]
+    assert chat._fit_summarizer_input(msgs, 500, 100_000) == ""
+
+
+def test_summarize_returns_none_when_payload_is_empty():
+    client = _BudgetClient(context_size=1)
+    chat = Chat(client)
+    chat.append("user", "a" * 1000)
+    chat.append("assistant", "b" * 1000)
+    assert chat._summarize(chat.conv[2:]) is None
+    assert client.chats == []
+
+
+def _big_messages() -> list[dict]:
+    return [{"role": "user", "content": "a" * 4000}]
+
+
+def test_summarize_retries_with_a_smaller_payload(caplog):
+    client = _BudgetClient()
+    client.chat = MagicMock(side_effect=_prompt_too_long_error())
+    chat = Chat(client)
+    assert chat._summarize(_big_messages()) is None
+    assert client.chat.call_count == 3
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert [r.message for r in warnings] == [
+        "Summarizer prompt exceeds the model context window, "
+        "retrying with a smaller one"
+    ] * 3
+    sizes = [
+        len(c.kwargs["messages"][1]["content"]) for c in client.chat.call_args_list
+    ]
+    assert sizes[0] > sizes[1] > sizes[2]
+
+
+def test_summarize_succeeds_on_a_later_attempt():
+    client = _BudgetClient()
+    client.chat = MagicMock(
+        side_effect=[
+            _prompt_too_long_error(),
+            {"choices": [{"message": {"role": "assistant", "content": "ok"}}]},
+        ]
+    )
+    chat = Chat(client)
+    result = chat._summarize(_big_messages())
+    assert result is not None
+    assert result["message"] == "ok"
+    assert client.chat.call_count == 2
+    first, second = (c.kwargs["messages"] for c in client.chat.call_args_list)
+    assert len(json.dumps(second)) <= len(json.dumps(first))
+
+
+def test_summarize_gives_up_when_the_payload_cannot_shrink(caplog):
+    client = _BudgetClient()
+    client.chat = MagicMock(side_effect=_prompt_too_long_error())
+    chat = Chat(client)
+    assert chat._summarize([{"role": "user", "content": "hello"}]) is None
+    assert client.chat.call_count == 1
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+
+
+def test_summarize_reraises_other_http_errors():
+    client = _BudgetClient()
+    client.chat = MagicMock(side_effect=_prompt_too_long_error(400, "bad model"))
+    chat = Chat(client)
+    with pytest.raises(requests.exceptions.HTTPError):
+        chat._summarize(_big_messages())
+
+
+def test_compress_context_drops_messages_it_cannot_summarize(caplog):
+    client = _BudgetClient(context_size=1)
+    chat = Chat(client)
+    chat.append("user", "a" * 1000)
+    chat.append("assistant", "b" * 1000)
+    chat.append("user", "msg3")
+    chat.append("assistant", "resp3")
+    chat.append("user", "msg4")
+    chat.append("assistant", "resp4")
+
+    usage = chat.compress_context()
+    assert usage == {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "prompt_time": 0,
+        "completion_time": 0,
+        "cost": 0,
+    }
+    assert chat.conv[2] == {
+        "role": "system",
+        "content": "[Context compressed: 2 previous messages dropped]",
+    }
+    assert len(chat.conv) == 6
+    assert client.chats == []
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert [r.message for r in warnings] == [
+        "Dropping 2 messages that cannot be summarized"
+    ]
+
+
+def test_compress_context_fits_a_summarizer_prompt_that_exceeds_the_window():
+    """A huge conversation must not make the summarizer prompt too long."""
+
+    class RealisticClient(_BudgetClient):
+        """Rejects any prompt above the hard window limit, like a real backend."""
+
+        def __init__(self) -> None:
+            super().__init__(context_size=1000, chars_per_token=4)
+            self.summarizer_prompts: list[str] = []
+
+        def chat(self, messages, **_kwargs):
+            if self.count_tokens(messages) > self._context_size:
+                raise _prompt_too_long_error()
+            if len(messages) == 2 and messages[0]["content"] == (
+                tiz_chat.SUMMARIZER_SYS_PROMPT
+            ):
+                self.summarizer_prompts.append(messages[1]["content"] or "")
+            return {"choices": [{"message": {"role": "assistant", "content": "sum"}}]}
+
+    client = RealisticClient()
+    chat = Chat(client, ctx_ratio=0.9)
+    for i in range(20):
+        chat.append("user", f"msg{i} " + "x" * 500)
+        chat.append("assistant", f"resp{i} " + "y" * 500)
+
+    usage = chat.compress_context()
+    assert usage == {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "prompt_time": 0,
+        "completion_time": 0,
+        "cost": 0,
+    }
+    assert chat.conv[2]["role"] == "system"
+    assert chat.conv[2]["content"].startswith("[Context compressed: 19 previous")
+    assert len(chat.conv) == 1 + 1 + 1 + 20
+    assert len(client.summarizer_prompts) == 1
+    summarizer_tokens = client.count_tokens(
+        [{"role": "user", "content": client.summarizer_prompts[0]}]
+    )
+    assert summarizer_tokens <= 500
+
+
+def test_send_does_not_recurse_into_the_summarizer_subtask(caplog):
+    """The bug: the summarizer sub-task compressed itself until it failed."""
+
+    class WindowClient(_BudgetClient):
+        def __init__(self) -> None:
+            super().__init__(context_size=1000, chars_per_token=4)
+            self.main_calls = 0
+
+        def chat(self, messages, **_kwargs):
+            if self.count_tokens(messages) > self._context_size:
+                raise _prompt_too_long_error()
+            if messages[0]["content"] == tiz_chat.SUMMARIZER_SYS_PROMPT:
+                return {
+                    "choices": [{"message": {"role": "assistant", "content": "sum"}}]
+                }
+            self.main_calls += 1
+            return {"choices": [{"message": {"role": "assistant", "content": "ok"}}]}
+
+    client = WindowClient()
+    chat = Chat(client, ctx_ratio=0.9)
+    for i in range(20):
+        chat.append("user", f"msg{i} " + "x" * 500)
+        chat.append("assistant", f"resp{i} " + "y" * 500)
+
+    result = chat.send_message("go")
+    assert result["message"] == "ok"
+    assert client.main_calls == 1
+    warnings = [r.message for r in caplog.records if r.levelname == "WARNING"]
+    assert warnings == []
+
+
+# ===========================================================================
+# _valid_tail tests
+# ===========================================================================
+
+
+def test_valid_tail_drops_leading_orphan_tool_messages():
+    msgs = [
+        {"role": "tool", "content": "orphan1", "tool_call_id": "1"},
+        {"role": "tool", "content": "orphan2", "tool_call_id": "2"},
+        {"role": "assistant", "content": "hi"},
+    ]
+    assert Chat._valid_tail(msgs) == [{"role": "assistant", "content": "hi"}]
+
+
+def test_valid_tail_keeps_messages_not_starting_with_tool():
+    msgs = [{"role": "user", "content": "hi"}, {"role": "tool", "content": "t"}]
+    assert Chat._valid_tail(msgs) == msgs
+
+
+def test_valid_tail_of_all_tool_messages_is_empty():
+    msgs = [{"role": "tool", "content": "orphan"}]
+    assert Chat._valid_tail(msgs) == []
+
+
+def test_valid_tail_of_empty_list_is_empty():
+    assert Chat._valid_tail([]) == []
+
+
+def test_compress_context_drops_orphan_tool_messages():
+    class SummarizerClient(_BudgetClient):
+        def chat(self, messages, **_kwargs):
+            self.chats.append(messages)
+            return {"choices": [{"message": {"role": "assistant", "content": "s"}}]}
+
+    client = SummarizerClient()
+    chat = Chat(client)
+    chat.append("user", "u1")
+    chat.append("assistant", "a1", {"tool_calls": [{"id": "1"}]})
+    chat.append("tool", "t1", {"tool_call_id": "1", "name": "dummy_tool"})
+    chat.append("tool", "t2", {"tool_call_id": "2", "name": "dummy_tool"})
+    chat.append("user", "u2")
+
+    chat.compress_context()
+    assert [m["role"] for m in chat.conv] == ["system", "user", "system", "user"]
+    assert chat.conv[3] == {"role": "user", "content": "u2"}
 
 
 # ===========================================================================
