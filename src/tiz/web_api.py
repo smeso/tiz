@@ -6,11 +6,8 @@ import asyncio
 import ctypes
 import json
 import re
-import sys
 import threading
 import time
-import types
-import warnings
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from http import HTTPStatus
@@ -367,65 +364,6 @@ def _guess_mime(suffix: str) -> str:
     return mime_map.get(suffix, "application/octet-stream")
 
 
-_MINIFIABLE_MIMES = frozenset(
-    {
-        "text/html",
-        "text/css",
-        "application/javascript",
-        "image/svg+xml",
-    }
-)
-
-_minify_cache: dict[str, bytes] = {}
-
-
-def clear_minify_cache() -> None:
-    """Clear the in-memory minify cache."""
-    _minify_cache.clear()
-
-
-def _minify_if_possible(content: bytes, content_type: str) -> bytes:
-    """Minify HTML/CSS/SVG/JS content.
-
-    Uses rjsmin for JavaScript and htmlmin for HTML/CSS/SVG.
-    Falls back silently if the required library is unavailable.
-    """
-    if content_type not in _MINIFIABLE_MIMES:
-        return content
-    try:
-        text = content.decode("utf-8")
-    except UnicodeDecodeError:
-        return content
-    if content_type == "application/javascript":
-        try:
-            import rjsmin  # noqa: PLC0415
-
-            minified: str = rjsmin.jsmin(text)
-        except ImportError:
-            return content
-    else:
-        try:
-            if sys.version_info >= (3, 13) and "cgi" not in sys.modules:
-                try:
-                    import cgi  # noqa: F401
-                except ModuleNotFoundError:
-                    sys.modules["cgi"] = types.ModuleType("cgi")
-            with warnings.catch_warnings():
-                warnings.filterwarnings("ignore", message=".*cgi.*deprecated.*")
-                import htmlmin  # noqa: PLC0415
-
-            minified = htmlmin.minify(
-                text,
-                remove_comments=True,
-                remove_empty_space=True,
-                remove_all_empty_space=False,
-                remove_optional_attribute_quotes=False,
-            )
-        except ImportError:
-            return content
-    return minified.encode("utf-8")
-
-
 def _slugify(text: str) -> str:
     """Convert a string to a URL-friendly slug."""
     slug = text.lower().strip()
@@ -707,12 +645,7 @@ async def _serve_static_async(
     static_dir: Path,
     file_path: str,
 ) -> HTTPResponse:
-    """Serve a static file asynchronously. Refuses to serve hidden files (names starting with '.').
-
-    If the relevant minifier library is installed (rjsmin for JS, htmlmin for
-    HTML/CSS/SVG), minifies files and caches the result in memory using the
-    absolute path as key.
-    """
+    """Serve a static file asynchronously. Refuses to serve hidden files (names starting with '.')."""
     path = file_path.lstrip("/")
     if not path:
         path = "index.html"
@@ -725,15 +658,8 @@ async def _serve_static_async(
         if any(part.startswith(".") for part in rel.parts):
             return HTTPStatus.NOT_FOUND, {"Content-Type": "text/plain"}, b"Not Found"
         content_type = _guess_mime(file_path_resolved.suffix)
-        abs_path = str(file_path_resolved)
-        cached = _minify_cache.get(abs_path)
-        if cached is not None:
-            body = cached
-        else:
-            with file_path_resolved.open("rb") as f:
-                body = f.read()
-            body = _minify_if_possible(body, content_type)
-            _minify_cache[abs_path] = body
+        with file_path_resolved.open("rb") as f:
+            body = f.read()
         return HTTPStatus.OK, {"Content-Type": content_type}, body
     return HTTPStatus.NOT_FOUND, {"Content-Type": "text/plain"}, b"Not Found"
 

@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import sys
 import threading
 import time
 from pathlib import Path
@@ -1398,62 +1397,18 @@ def test_static_file_index_html(manifest: Manifest, tmp_path: Path) -> None:
     asyncio.run(_test())
 
 
-def test_static_file_minified_html(manifest: Manifest, tmp_path: Path) -> None:
-    """Test that HTML files get minified when served."""
-
-    async def _test() -> None:
-        from websockets.server import serve
-
-        static_dir = tmp_path / "static"
-        static_dir.mkdir()
-        html_content = "<!-- comment --><html>\n<body>\n<p>Hello</p>\n</body>\n</html>"
-        (static_dir / "test.html").write_text(html_content, encoding="utf-8")
-
-        app = App()
-        app._static_dir = static_dir
-        app.add_endpoint(
-            "chat",
-            EndpointConfig(manifest=manifest, base_path=tmp_path),
-        )
-
-        server = await serve(
-            app._ws_handler,
-            "127.0.0.1",
-            0,
-            process_request=app._process_request,
-            server_header=None,
-            ping_interval=None,
-            max_size=100 * 1024 * 1024,
-        )
-        sockets = tuple(server.sockets)
-        port = sockets[0].getsockname()[1]
-
-        try:
-            status, body = await _http_get("127.0.0.1", port, "/test.html")
-            assert status == 200
-            assert b"<!-- comment -->" not in body  # comments removed by minifier
-            assert b"<html><body><p>Hello</p></body></html>" in body
-        finally:
-            server.close()
-            await server.wait_closed()
-
-    asyncio.run(_test())
-
-
 def test_static_file_css_and_js(manifest: Manifest, tmp_path: Path) -> None:
-    """Test serving CSS and JS files with minification."""
+    """Test serving CSS and JS files verbatim (no minification)."""
 
     async def _test() -> None:
         from websockets.server import serve
 
         static_dir = tmp_path / "static"
         static_dir.mkdir()
-        (static_dir / "style.css").write_text(
-            "body { color: red; }\n/* comment */", encoding="utf-8"
-        )
-        (static_dir / "script.js").write_text(
-            "var x = 1; // comment\n", encoding="utf-8"
-        )
+        css_content = "body { color: red; }\n/* comment */"
+        js_content = "var x = 1; // comment\n"
+        (static_dir / "style.css").write_text(css_content, encoding="utf-8")
+        (static_dir / "script.js").write_text(js_content, encoding="utf-8")
 
         app = App()
         app._static_dir = static_dir
@@ -1477,69 +1432,11 @@ def test_static_file_css_and_js(manifest: Manifest, tmp_path: Path) -> None:
         try:
             status, body = await _http_get("127.0.0.1", port, "/style.css")
             assert status == 200
-            # CSS gets minified via htmlmin
-            assert len(body) > 0
+            assert body == css_content.encode("utf-8")
 
             status, body = await _http_get("127.0.0.1", port, "/script.js")
             assert status == 200
-            # JS gets minified via rjsmin
-            assert b"// comment" not in body
-        finally:
-            server.close()
-            await server.wait_closed()
-
-    asyncio.run(_test())
-
-
-def test_static_file_minify_cache(manifest: Manifest, tmp_path: Path) -> None:
-    """Test that minified files are cached and served from cache."""
-
-    async def _test() -> None:
-        from websockets.server import serve
-
-        from tiz.web_api import clear_minify_cache
-
-        clear_minify_cache()
-
-        static_dir = tmp_path / "static"
-        static_dir.mkdir()
-        (static_dir / "test.html").write_text("<html>Hello</html>", encoding="utf-8")
-
-        app = App()
-        app._static_dir = static_dir
-        app.add_endpoint(
-            "chat",
-            EndpointConfig(manifest=manifest, base_path=tmp_path),
-        )
-
-        server = await serve(
-            app._ws_handler,
-            "127.0.0.1",
-            0,
-            process_request=app._process_request,
-            server_header=None,
-            ping_interval=None,
-            max_size=100 * 1024 * 1024,
-        )
-        sockets = tuple(server.sockets)
-        port = sockets[0].getsockname()[1]
-
-        try:
-            # First request should minify and cache
-            status, body = await _http_get("127.0.0.1", port, "/test.html")
-            assert status == 200
-            assert body == b"<html>Hello</html>"
-
-            # Second request should come from cache
-            status, body2 = await _http_get("127.0.0.1", port, "/test.html")
-            assert status == 200
-            assert body2 == body
-
-            # Clear cache and verify it still works
-            clear_minify_cache()
-            status, body3 = await _http_get("127.0.0.1", port, "/test.html")
-            assert status == 200
-            assert body3 == body
+            assert body == js_content.encode("utf-8")
         finally:
             server.close()
             await server.wait_closed()
@@ -1548,14 +1445,10 @@ def test_static_file_minify_cache(manifest: Manifest, tmp_path: Path) -> None:
 
 
 def test_static_file_binary(manifest: Manifest, tmp_path: Path) -> None:
-    """Test serving a binary file (non-minifiable MIME type)."""
+    """Test serving text and JSON files verbatim."""
 
     async def _test() -> None:
         from websockets.server import serve
-
-        from tiz.web_api import clear_minify_cache
-
-        clear_minify_cache()
 
         static_dir = tmp_path / "static"
         static_dir.mkdir()
@@ -1884,48 +1777,6 @@ def test_parse_named_ws_path() -> None:
     assert remaining == "/chat/ws/extra"
 
 
-def test_minify_if_possible() -> None:
-    """Test the _minify_if_possible helper function."""
-    from tiz.web_api import _minify_if_possible
-
-    # Non-minifiable type should return unchanged
-    result = _minify_if_possible(b"hello world", "text/plain")
-    assert result == b"hello world"
-
-    # HTML should be minified
-    result = _minify_if_possible(
-        b"<!-- comment --><html>\n<body>\n<p>Hello</p>\n</body>\n</html>",
-        "text/html",
-    )
-    assert b"<!-- comment -->" not in result
-    assert b"<html><body><p>Hello</p></body></html>" in result
-
-    # JavaScript should be minified
-    result = _minify_if_possible(
-        b"var x = 1;\nvar y = 2;\n// comment\n",
-        "application/javascript",
-    )
-    assert b"// comment" not in result
-    assert b"var x=1" in result
-
-    # SVG should be minified
-    result = _minify_if_possible(
-        b"<!-- c --><svg>\n<text>Hi</text>\n</svg>",
-        "image/svg+xml",
-    )
-    assert b"<svg><text>Hi</text></svg>" in result
-
-
-def test_clear_minify_cache() -> None:
-    """Test clear_minify_cache function."""
-    from tiz.web_api import _minify_cache, clear_minify_cache
-
-    _minify_cache["test"] = b"hello"
-    assert "test" in _minify_cache
-    clear_minify_cache()
-    assert "test" not in _minify_cache
-
-
 def test_app_run_method(manifest: Manifest) -> None:
     """Test the App.run method with KeyboardInterrupt."""
 
@@ -2185,17 +2036,6 @@ def test_update_callback_save_exception(manifest: Manifest) -> None:
     assert handler._pending_save_callback is False
 
 
-def test_minify_if_possible_non_minifiable() -> None:
-    """Test _minify_if_possible returns original content for non-minifiable types."""
-    from tiz.web_api import _minify_if_possible
-
-    result = _minify_if_possible(b"hello world", "text/plain")
-    assert result == b"hello world"
-
-    result = _minify_if_possible(b'{"key": "value"}', "application/json")
-    assert result == b'{"key": "value"}'
-
-
 def test_run_simple_invalid_config(tmp_path: Path) -> None:
     """Test run_simple with an invalid config path."""
     from tiz.web_api import run_simple
@@ -2334,46 +2174,6 @@ def test_confirm_callback_timeout_exit(manifest: Manifest) -> None:
     thread.join(timeout=2)
     assert len(results) == 1
     assert results[0] is False
-
-
-def test_minify_if_possible_js_import_error() -> None:
-    """Test _minify_if_possible when rjsmin is not available."""
-
-    import builtins
-
-    from tiz.web_api import _minify_if_possible
-
-    orig_import = builtins.__import__
-
-    def mock_import(name: str, *args: Any, **kwargs: Any) -> Any:
-        if name == "rjsmin":
-            raise ImportError(f"No module named '{name}'")
-        return orig_import(name, *args, **kwargs)
-
-    with patch("builtins.__import__", side_effect=mock_import):
-        result = _minify_if_possible(b"var x = 1;", "application/javascript")
-        assert result == b"var x = 1;"
-
-
-def test_minify_if_possible_html_import_error() -> None:
-    """Test _minify_if_possible when htmlmin is not available."""
-
-    import builtins
-
-    from tiz.web_api import _minify_if_possible
-
-    orig_import = builtins.__import__
-
-    def mock_import(name: str, *args: Any, **kwargs: Any) -> Any:
-        if name == "htmlmin":
-            raise ImportError(f"No module named '{name}'")
-        return orig_import(name, *args, **kwargs)
-
-    with patch("builtins.__import__", side_effect=mock_import):
-        result = _minify_if_possible(
-            b"<html>\n<body>\n<p>Hello</p>\n</body>\n</html>", "text/html"
-        )
-        assert result == b"<html>\n<body>\n<p>Hello</p>\n</body>\n</html>"
 
 
 def test_ws_handler_invalid_path_direct(manifest: Manifest) -> None:
@@ -3664,56 +3464,6 @@ def test_non_dict_json_number_via_websocket(manifest: Manifest) -> None:
     asyncio.run(_test())
 
 
-def test_static_file_binary_as_html_triggers_unicode_error(
-    manifest: Manifest, tmp_path: Path
-) -> None:
-    """Test serving a binary file with .html extension triggers UnicodeDecodeError.
-
-    This covers lines 395-396 in _minify_if_possible.
-    """
-    from tiz.web_api import clear_minify_cache
-
-    async def _test() -> None:
-        from websockets.server import serve
-
-        clear_minify_cache()
-
-        static_dir = tmp_path / "static"
-        static_dir.mkdir()
-        binary_data = bytes([0xFF, 0xFE, 0x00, 0x00])
-        (static_dir / "binary.html").write_bytes(binary_data)
-
-        app = App()
-        app._static_dir = static_dir
-        app.add_endpoint(
-            "chat",
-            EndpointConfig(manifest=manifest, base_path=tmp_path),
-        )
-
-        server = await serve(
-            app._ws_handler,
-            "127.0.0.1",
-            0,
-            process_request=app._process_request,
-            server_header=None,
-            ping_interval=None,
-            max_size=100 * 1024 * 1024,
-        )
-        sockets = tuple(server.sockets)
-        port = sockets[0].getsockname()[1]
-
-        try:
-            status, body = await _http_get("127.0.0.1", port, "/binary.html")
-            assert status == 200
-            # Content should be returned as-is since UnicodeDecodeError prevents minification
-            assert body == binary_data
-        finally:
-            server.close()
-            await server.wait_closed()
-
-    asyncio.run(_test())
-
-
 def test_stop_when_not_running(manifest: Manifest) -> None:
     """Test that calling stop() when loop is None does nothing.
 
@@ -3791,151 +3541,3 @@ def test_run_simple_with_endpoints_and_app_holder(tmp_path: Path) -> None:
         )
 
     assert len(app_holder) == 1
-
-
-def test_static_html_minify_py313_cgi_import(
-    manifest: Manifest, tmp_path: Path
-) -> None:
-    """Serve minified HTML over HTTP with the Python 3.13+ cgi import shim.
-
-    Simulates Python >= 3.13 where ``import cgi`` still works, so the
-    successful-import branch of the shim in _minify_if_possible runs
-    (web_api.py lines 409-410). The HTML file is fetched over HTTP and
-    must come back minified.
-    """
-    from collections import namedtuple
-
-    from tiz.web_api import clear_minify_cache
-
-    async def _test() -> None:
-        from websockets.server import serve
-
-        clear_minify_cache()
-
-        static_dir = tmp_path / "static"
-        static_dir.mkdir()
-        (static_dir / "py313.html").write_text(
-            "<!-- comment --><html>\n<body>\n<p>Hi</p>\n</body>\n</html>",
-            encoding="utf-8",
-        )
-
-        app = App()
-        app._static_dir = static_dir
-        app.add_endpoint(
-            "chat",
-            EndpointConfig(manifest=manifest, base_path=tmp_path),
-        )
-
-        server = await serve(
-            app._ws_handler,
-            "127.0.0.1",
-            0,
-            process_request=app._process_request,
-            server_header=None,
-            ping_interval=None,
-            max_size=100 * 1024 * 1024,
-        )
-        sockets = tuple(server.sockets)
-        port = sockets[0].getsockname()[1]
-
-        try:
-            status, body = await _http_get("127.0.0.1", port, "/py313.html")
-            assert status == 200
-            assert body == b"<html><body><p>Hi</p></body></html>"
-        finally:
-            server.close()
-            await server.wait_closed()
-
-    version_info = namedtuple(
-        "version_info", ["major", "minor", "micro", "releaselevel", "serial"]
-    )
-    had_cgi = "cgi" in sys.modules
-    orig_cgi = sys.modules.get("cgi")
-    try:
-        sys.modules.pop("cgi", None)
-        with patch("tiz.web_api.sys.version_info", version_info(3, 13, 0, "final", 0)):
-            asyncio.run(_test())
-    finally:
-        if had_cgi and orig_cgi is not None:
-            sys.modules["cgi"] = orig_cgi
-        else:
-            sys.modules.pop("cgi", None)
-
-
-def test_static_html_minify_py313_cgi_import_missing(
-    manifest: Manifest, tmp_path: Path
-) -> None:
-    """Serve minified HTML over HTTP when ``import cgi`` raises.
-
-    Simulates Python >= 3.13 with the ``cgi`` module removed, so the shim
-    installs a placeholder module (web_api.py lines 411-412). The HTML
-    file is fetched over HTTP and must come back minified.
-    """
-    import builtins
-    from collections import namedtuple
-
-    from tiz.web_api import clear_minify_cache
-
-    async def _test() -> None:
-        from websockets.server import serve
-
-        clear_minify_cache()
-
-        static_dir = tmp_path / "static"
-        static_dir.mkdir()
-        (static_dir / "py313-nocgi.html").write_text(
-            "<!-- comment --><html>\n<body>\n<p>Hi</p>\n</body>\n</html>",
-            encoding="utf-8",
-        )
-
-        app = App()
-        app._static_dir = static_dir
-        app.add_endpoint(
-            "chat",
-            EndpointConfig(manifest=manifest, base_path=tmp_path),
-        )
-
-        server = await serve(
-            app._ws_handler,
-            "127.0.0.1",
-            0,
-            process_request=app._process_request,
-            server_header=None,
-            ping_interval=None,
-            max_size=100 * 1024 * 1024,
-        )
-        sockets = tuple(server.sockets)
-        port = sockets[0].getsockname()[1]
-
-        try:
-            status, body = await _http_get("127.0.0.1", port, "/py313-nocgi.html")
-            assert status == 200
-            assert body == b"<html><body><p>Hi</p></body></html>"
-        finally:
-            server.close()
-            await server.wait_closed()
-
-    version_info = namedtuple(
-        "version_info", ["major", "minor", "micro", "releaselevel", "serial"]
-    )
-    orig_import = builtins.__import__
-
-    def _mock_import(name: str, *args: Any, **kwargs: Any) -> Any:
-        if name == "cgi" and "cgi" not in sys.modules:
-            raise ModuleNotFoundError(f"No module named '{name}'")
-        return orig_import(name, *args, **kwargs)
-
-    had_cgi = "cgi" in sys.modules
-    orig_cgi = sys.modules.get("cgi")
-    try:
-        sys.modules.pop("cgi", None)
-        with (
-            patch("tiz.web_api.sys.version_info", version_info(3, 13, 0, "final", 0)),
-            patch("builtins.__import__", side_effect=_mock_import),
-        ):
-            asyncio.run(_test())
-    finally:
-        if had_cgi and orig_cgi is not None:
-            sys.modules["cgi"] = orig_cgi
-        else:
-            sys.modules.pop("cgi", None)

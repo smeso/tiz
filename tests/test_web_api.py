@@ -19,12 +19,10 @@ from tiz.web_api import (
     ChatWebSocketHandler,
     _enrich_headers,
     _guess_mime,
-    _minify_if_possible,
     _parse_named_ws_path,
     _serve_static_async,
     _set_async_keyboard_interrupt,
     _slugify,
-    clear_minify_cache,
 )
 from tiz.web_config_parser import EndpointConfig
 
@@ -187,7 +185,6 @@ class TestSecurityHeadersNoDuplication:
 
     def test_static_file_headers_not_doubled(self, tmp_path: Path) -> None:
         """Static file should return plain dict headers."""
-        clear_minify_cache()
         html_content = "<html><body>Hello</body></html>"
         html_dir = tmp_path / "static"
         html_dir.mkdir()
@@ -204,7 +201,6 @@ class TestSecurityHeadersNoDuplication:
 
     def test_static_file_headers_are_properly_set(self, tmp_path: Path) -> None:
         """Enriching the result of _serve_static_async should give all security headers."""
-        clear_minify_cache()
         html_content = "<html><body>Hello</body></html>"
         html_dir = tmp_path / "static"
         html_dir.mkdir()
@@ -223,7 +219,6 @@ class TestSecurityHeadersNoDuplication:
 
     def test_static_404_headers_not_doubled(self, tmp_path: Path) -> None:
         """404 from static serving returns plain dict, enrichment happens once."""
-        clear_minify_cache()
         static_dir = tmp_path / "static"
         static_dir.mkdir()
 
@@ -269,7 +264,6 @@ class TestSecurityHeadersNoDuplication:
         self, tmp_path: Path
     ) -> None:
         """_process_request passes request headers when serving a static file."""
-        clear_minify_cache()
         html_dir = tmp_path / "static"
         html_dir.mkdir()
         html_file = html_dir / "index.html"
@@ -348,7 +342,6 @@ class TestSecurityHeadersNoDuplication:
         self, tmp_path: Path
     ) -> None:
         """When no request headers provided, no CORS header in response."""
-        clear_minify_cache()
         html_dir = tmp_path / "static"
         html_dir.mkdir()
         html_file = html_dir / "index.html"
@@ -363,239 +356,6 @@ class TestSecurityHeadersNoDuplication:
         assert status == HTTPStatus.OK
         assert isinstance(resp_headers, Headers)
         assert resp_headers.get("Access-Control-Allow-Origin") is None
-
-
-class TestMinify:
-    """Tests for the _minify_if_possible function."""
-
-    def test_non_minifiable_mime_passthrough(self) -> None:
-        """Content with a non-minifiable MIME type should be returned unchanged."""
-        content = b"any content here"
-        result = _minify_if_possible(content, "application/json")
-        assert result == content
-
-    def test_html_minification_with_htmlmin(self) -> None:
-        """HTML content should be minified via htmlmin if available."""
-        content = b"<html>\n<head>\n  <title>Test</title>\n</head>\n<body>\n  <p>Hello</p>\n</body>\n</html>"
-        result = _minify_if_possible(content, "text/html")
-        assert len(result) < len(content)
-        assert b"<title>Test</title>" in result
-        assert b"Hello" in result
-
-    def test_css_minification(self) -> None:
-        """CSS content should be minified via htmlmin if available."""
-        content = b"body {\n  color: red;\n  margin: 0;\n}\n"
-        result = _minify_if_possible(content, "text/css")
-        assert len(result) < len(content)
-        assert b"color: red" in result
-
-    def test_js_minification_with_rjsmin(self) -> None:
-        """JS content should be minified via rjsmin if available."""
-        content = b"function hello() {\n  console.log('hello world');\n}\n"
-        result = _minify_if_possible(content, "application/javascript")
-        assert len(result) < len(content)
-        result_str = result.decode("utf-8")
-        assert "function hello()" in result_str
-        assert "console.log" in result_str
-
-    def test_js_minification_removes_comments(self) -> None:
-        """rjsmin should strip JS comments."""
-        content = b"// this is a comment\nvar x = 1;\n/* block comment */\nvar y = 2;\n"
-        result = _minify_if_possible(content, "application/javascript")
-        result_str = result.decode("utf-8")
-        assert "var x=1" in result_str or "var x = 1" in result_str
-        assert "var y=2" in result_str or "var y = 2" in result_str
-
-    def test_svg_minification(self) -> None:
-        """SVG content should be minified via htmlmin if available."""
-        content = b'<svg xmlns="http://www.w3.org/2000/svg">\n  <circle cx="50" cy="50" r="40" />\n</svg>'
-        result = _minify_if_possible(content, "image/svg+xml")
-        assert len(result) < len(content)
-        assert b"<circle" in result
-
-    def test_html_minification_cgi_shim(self, monkeypatch) -> None:
-        """htmlmin needs a cgi shim on Python 3.13+ where cgi was removed."""
-        import builtins
-        import sys as _sys
-
-        orig_import = builtins.__import__
-        monkeypatch.setattr(_sys, "version_info", (3, 13, 0))
-        monkeypatch.delitem(_sys.modules, "cgi", raising=False)
-
-        def mock_import(name, *args, **kwargs):
-            if name == "cgi":
-                raise ModuleNotFoundError("No module named 'cgi'")
-            return orig_import(name, *args, **kwargs)
-
-        monkeypatch.setattr(builtins, "__import__", mock_import)
-        content = b"<html>\n<p>Hello</p>\n</html>"
-        result = _minify_if_possible(content, "text/html")
-        assert len(result) < len(content)
-
-    def test_minify_cache_used(self) -> None:
-        """Minified content should be cached in _minify_cache."""
-        clear_minify_cache()
-        content = b"<p>hello</p>"
-        result = _minify_if_possible(content, "text/html")
-        assert result is not None
-
-    def test_cache_in_serve_static(self, tmp_path: Path) -> None:
-        """_serve_static_async should cache minified results."""
-        from tiz.web_api import _minify_cache
-
-        clear_minify_cache()
-        static_dir = tmp_path / "static_js"
-        static_dir.mkdir()
-        js_file = static_dir / "script.js"
-        js_file.write_text("function foo() {\n  return 1;\n}\n")
-
-        status, headers, body = asyncio.run(
-            _serve_static_async(static_dir, "/script.js")
-        )
-        assert status == HTTPStatus.OK
-        assert isinstance(headers, dict)
-        assert headers.get("Content-Type") == "application/javascript"
-        assert len(_minify_cache) == 1
-
-        status2, headers2, body2 = asyncio.run(
-            _serve_static_async(static_dir, "/script.js")
-        )
-        assert status2 == HTTPStatus.OK
-        assert body2 == body
-
-    def test_clear_cache(self) -> None:
-        """clear_minify_cache should empty the cache."""
-        from tiz.web_api import _minify_cache
-
-        clear_minify_cache()
-        assert len(_minify_cache) == 0
-        _minify_cache["/test"] = b"cached"
-        assert len(_minify_cache) == 1
-        clear_minify_cache()
-        assert len(_minify_cache) == 0
-
-    def test_minify_html_preserves_content(self) -> None:
-        """Minified HTML should retain all meaningful content."""
-        content = b"<html><body><p>Hello World</p><a href='test'>Link</a></body></html>"
-        result = _minify_if_possible(content, "text/html")
-        assert b"Hello World" in result
-        assert b"Link" in result
-
-    def test_minify_js_preserves_content(self) -> None:
-        """Minified JS should retain all meaningful code."""
-        content = b"var msg = 'hello world'; console.log(msg);"
-        result = _minify_if_possible(content, "application/javascript")
-        result_str = result.decode("utf-8")
-        assert "hello world" in result_str
-        assert "console.log" in result_str
-
-    def test_minify_js_empty_string(self) -> None:
-        """Empty JS content should be handled."""
-        content = b""
-        result = _minify_if_possible(content, "application/javascript")
-        assert result == b""
-
-    def test_minify_html_empty_string(self) -> None:
-        """Empty HTML content should be handled."""
-        content = b""
-        result = _minify_if_possible(content, "text/html")
-        assert result == b""
-
-    def test_minify_invalid_utf8_returns_original(self) -> None:
-        """Invalid UTF-8 content with a minifiable MIME type should return the original bytes."""
-        content = b"\xff\xfe\x00\xff"
-        result = _minify_if_possible(content, "text/html")
-        assert result == content
-
-        content2 = b"\x80\x81\x82"
-        result2 = _minify_if_possible(content2, "application/javascript")
-        assert result2 == content2
-
-        content3 = b"\xff\xfe"
-        result3 = _minify_if_possible(content3, "image/svg+xml")
-        assert result3 == content3
-
-        content4 = b"\x00\x01\x02"
-        result4 = _minify_if_possible(content4, "text/css")
-        assert result4 == content4
-
-    def test_minify_js_unicode_content(self) -> None:
-        """JS content with Unicode characters should be minified correctly."""
-        content = (
-            "function greet(name) {\n  console.log('こんにちは ' + name);\n}\n".encode()
-        )
-        result = _minify_if_possible(content, "application/javascript")
-        result_str = result.decode("utf-8")
-        assert "greet" in result_str
-        assert "こんにちは" in result_str
-
-    def test_minify_preserves_js_semicolons(self) -> None:
-        """rjsmin preserves necessary semicolons in JS."""
-        content = b"var a = 1; var b = 2; var c = 3;"
-        result = _minify_if_possible(content, "application/javascript")
-        result_str = result.decode("utf-8")
-        assert "var a=1" in result_str or "var a = 1" in result_str
-        assert "var c=3" in result_str or "var c = 3" in result_str
-
-    def test_file_not_found_not_cached(self, tmp_path: Path) -> None:
-        """Non-existent files should not be cached."""
-        from tiz.web_api import _minify_cache
-
-        clear_minify_cache()
-        static_dir = tmp_path / "static_empty"
-        static_dir.mkdir()
-
-        status, headers, body = asyncio.run(
-            _serve_static_async(static_dir, "/nonexistent.js")
-        )
-        assert status == HTTPStatus.NOT_FOUND
-        assert len(_minify_cache) == 0
-
-    def test_js_import_error_passthrough(self) -> None:
-        """When rjsmin is not available, JS content passes through unchanged."""
-        import builtins
-        import sys as _sys
-
-        saved_rjsmin = _sys.modules.pop("rjsmin", None)
-        original_import = builtins.__import__
-
-        def mock_import(name, *args, **kwargs):
-            if name == "rjsmin":
-                raise ImportError("no rjsmin")
-            return original_import(name, *args, **kwargs)
-
-        try:
-            builtins.__import__ = mock_import
-            content = b"var x = 1;\n"
-            result = _minify_if_possible(content, "application/javascript")
-            assert result == content
-        finally:
-            builtins.__import__ = original_import
-            if saved_rjsmin is not None:
-                _sys.modules["rjsmin"] = saved_rjsmin
-
-    def test_html_minify_import_error(self) -> None:
-        """When htmlmin is not available, HTML content passes through."""
-        import builtins
-        import sys as _sys
-
-        saved_htmlmin = _sys.modules.pop("htmlmin", None)
-        original_import = builtins.__import__
-
-        def mock_import(name, *args, **kwargs):
-            if name == "htmlmin":
-                raise ImportError("no htmlmin")
-            return original_import(name, *args, **kwargs)
-
-        try:
-            builtins.__import__ = mock_import
-            content = b"<p>hello</p>"
-            result = _minify_if_possible(content, "text/html")
-            assert result == content
-        finally:
-            builtins.__import__ = original_import
-            if saved_htmlmin is not None:
-                _sys.modules["htmlmin"] = saved_htmlmin
 
 
 class TestAuthHeaders:
@@ -2079,6 +1839,94 @@ class TestApp:
             _serve_static_async(static_dir, "/../outside.txt")
         )
         assert status == HTTPStatus.NOT_FOUND
+
+    def test_serve_static_html_served_verbatim(self, tmp_path: Path) -> None:
+        """HTML files must be served byte-for-byte, never minified."""
+        static_dir = tmp_path / "static"
+        static_dir.mkdir()
+        content = (
+            b"<!-- comment --><html>\n  <body>\n    <p>Hello</p>\n  </body>\n</html>\n"
+        )
+        (static_dir / "test.html").write_bytes(content)
+
+        status, headers, body = self._run_async(
+            _serve_static_async(static_dir, "/test.html")
+        )
+        assert status == HTTPStatus.OK
+        assert headers == {"Content-Type": "text/html"}
+        assert body == content
+
+    def test_serve_static_css_js_svg_served_verbatim(self, tmp_path: Path) -> None:
+        """CSS, JS and SVG files must be served byte-for-byte, never minified."""
+        static_dir = tmp_path / "static"
+        static_dir.mkdir()
+        css = b"body {\n  color: red;\n}\n/* comment */\n"
+        js = b"// comment\nvar x = 1;\n  var y = 2;\n"
+        svg = b'<!-- c --><svg xmlns="http://www.w3.org/2000/svg">\n  <rect />\n</svg>'
+        (static_dir / "style.css").write_bytes(css)
+        (static_dir / "app.js").write_bytes(js)
+        (static_dir / "icon.svg").write_bytes(svg)
+
+        for name, content, mime in (
+            ("/style.css", css, "text/css"),
+            ("/app.js", js, "application/javascript"),
+            ("/icon.svg", svg, "image/svg+xml"),
+        ):
+            status, headers, body = self._run_async(
+                _serve_static_async(static_dir, name)
+            )
+            assert status == HTTPStatus.OK, name
+            assert headers == {"Content-Type": mime}, name
+            assert body == content, name
+
+    def test_serve_static_non_utf8_content_preserved(self, tmp_path: Path) -> None:
+        """Binary content in a .html file must be returned unchanged."""
+        static_dir = tmp_path / "static"
+        static_dir.mkdir()
+        content = bytes([0xFF, 0xFE, 0x00, 0x01])
+        (static_dir / "binary.html").write_bytes(content)
+
+        status, headers, body = self._run_async(
+            _serve_static_async(static_dir, "/binary.html")
+        )
+        assert status == HTTPStatus.OK
+        assert headers == {"Content-Type": "text/html"}
+        assert body == content
+
+    def test_serve_static_file_changes_are_picked_up(self, tmp_path: Path) -> None:
+        """Each request must read the file from disk (no caching of content)."""
+        static_dir = tmp_path / "static"
+        static_dir.mkdir()
+        target = static_dir / "page.html"
+        target.write_text("<html>first</html>")
+
+        status, headers, body = self._run_async(
+            _serve_static_async(static_dir, "/page.html")
+        )
+        assert status == HTTPStatus.OK
+        assert headers == {"Content-Type": "text/html"}
+        assert body == b"<html>first</html>"
+
+        target.write_text("<html>second</html>")
+
+        status, headers, body = self._run_async(
+            _serve_static_async(static_dir, "/page.html")
+        )
+        assert status == HTTPStatus.OK
+        assert headers == {"Content-Type": "text/html"}
+        assert body == b"<html>second</html>"
+
+    def test_serve_static_missing_file_returns_plain_404(self, tmp_path: Path) -> None:
+        """A missing file returns a plain-text 404 with the expected body."""
+        static_dir = tmp_path / "static"
+        static_dir.mkdir()
+
+        status, headers, body = self._run_async(
+            _serve_static_async(static_dir, "/missing.js")
+        )
+        assert status == HTTPStatus.NOT_FOUND
+        assert headers == {"Content-Type": "text/plain"}
+        assert body == b"Not Found"
 
     def test_input_callback_continue_branch(self) -> None:
         """_input_callback should handle timeout on wait and continue."""

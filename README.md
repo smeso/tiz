@@ -218,12 +218,6 @@ For shell autocomplete:
 pip install tizbot[completion]
 ```
 
-For minified web assets:
-
-```bash
-pip install tizbot[minify]
-```
-
 #### From the Debian package
 
 ```bash
@@ -246,7 +240,6 @@ Tiz requires:
 * **Python 3.10+**
 * A container runtime: **Podman** (must be available in PATH)
 * For audio recording in the terminal chat: **PyAudio** (`pip install tizbot[audio]`)
-* For minified web chat: **htmlmin2** and **rjsmin** (`pip install tizbot[minify]`)
 * For shell autocomplete: **argcomplete** (`pip install tizbot[completion]`)
 
 #### Quick start
