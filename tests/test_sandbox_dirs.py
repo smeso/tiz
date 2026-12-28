@@ -275,6 +275,89 @@ def test_remove_with_containers_force(sandbox_base: Path) -> None:
     assert not s.exists()
 
 
+def test_remove_readonly_shared_subdirs(sandbox_base: Path) -> None:
+    """Read-only directories under shared/, like the Go module cache, are removed."""
+    s = SandboxDirs("sb_ro_shared", base_path=sandbox_base)
+    s.create()
+    mod = s.shared_general_dir / "go" / "pkg" / "mod" / "example.com" / "lib@v1.0.0"
+    mod.mkdir(parents=True)
+    (mod / "lib.go").write_text("package lib\n", encoding="utf-8")
+    (mod / "lib.go").chmod(0o444)
+    parents = [mod, *list(mod.parents)[:4]]
+    for p in parents:
+        p.chmod(0o555)
+    try:
+        s.remove(force=True)
+        assert not s.exists()
+    finally:
+        for p in parents:
+            if p.exists():
+                p.chmod(0o755)
+
+
+def test_remove_unreadable_shared_subdirs(sandbox_base: Path) -> None:
+    """Directories without any permission bits are removed too."""
+    s = SandboxDirs("sb_unreadable_shared", base_path=sandbox_base)
+    s.create()
+    deep = s.shared_general_dir / "a" / "b"
+    deep.mkdir(parents=True)
+    (deep / "data.txt").write_text("data\n", encoding="utf-8")
+    locked = [deep.parent, deep]
+    for p in reversed(locked):
+        p.chmod(0o000)
+    try:
+        s.remove(force=True)
+        assert not s.exists()
+    finally:
+        for p in locked:
+            if p.exists():
+                p.chmod(0o755)
+
+
+def test_remove_does_not_chmod_symlink_target(
+    tmp_path: Path, sandbox_base: Path
+) -> None:
+    """Relaxing permissions must not touch directories outside the sandbox."""
+    outside = tmp_path / "outside_ro"
+    outside.mkdir()
+    (outside / "sub").mkdir()
+    (outside / "secret.txt").write_text("secret\n", encoding="utf-8")
+    outside.chmod(0o500)
+    (outside / "sub").chmod(0o500)
+    s = SandboxDirs("sb_symlink_target", base_path=sandbox_base)
+    s.create()
+    (s.shared_general_dir / "link").symlink_to(outside)
+    try:
+        s.remove(force=True)
+        assert not s.exists()
+        assert outside.stat().st_mode & 0o777 == 0o500
+        assert (outside / "sub").stat().st_mode & 0o777 == 0o500
+        assert (outside / "secret.txt").exists()
+    finally:
+        (outside / "sub").chmod(0o755)
+        outside.chmod(0o755)
+
+
+def test_relax_permission_ignores_errors(sandbox_base: Path) -> None:
+    """Paths that cannot be chmod-ed (e.g. owned by another user) are skipped."""
+    s = SandboxDirs("sb_relax_err", base_path=sandbox_base)
+    s.create()
+    with patch.object(Path, "chmod", side_effect=PermissionError("nope")):
+        s.remove(force=True)
+    assert not s.exists()
+
+
+def test_relax_tree_permissions_broken_symlink(
+    tmp_path: Path, sandbox_base: Path
+) -> None:
+    """A dangling symlink inside the sandbox does not break removal."""
+    s = SandboxDirs("sb_broken_link", base_path=sandbox_base)
+    s.create()
+    (s.shared_general_dir / "dangling").symlink_to(tmp_path / "does_not_exist")
+    s.remove(force=True)
+    assert not s.exists()
+
+
 def test_reopen_existing_with_different_project_raises(
     fake_original_project: Path, sandbox_base: Path
 ) -> None:

@@ -10,6 +10,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -544,6 +545,35 @@ class SandboxDirs:
         """Return ``True`` if the sandbox directory exists."""
         return self._sandbox_dir.exists()
 
+    @staticmethod
+    def _relax_permission(path: Path) -> None:
+        """Give the caller full permission on *path*.
+
+        Errors are ignored: paths owned by another user cannot be fixed
+        here anyway.  Symlinks are left alone because chmod would apply to
+        their target, which may live outside the sandbox.
+        """
+        if path.is_symlink():
+            return
+        with contextlib.suppress(OSError):
+            path.chmod(path.lstat().st_mode | stat.S_IRWXU)
+
+    @classmethod
+    def _relax_tree_permissions(cls, root: Path) -> None:
+        """Make every directory below *root* writable by its owner.
+
+        Removing an entry requires write permission on its parent directory,
+        so read-only directories inside the sandbox (e.g. the 0555
+        directories that the Go module cache creates under ``shared/``)
+        make :func:`shutil.rmtree` fail even when their owner is the user
+        running tiz.  Modes are relaxed before descending, so unreadable
+        directories are handled as well; symlinks are never followed.
+        """
+        cls._relax_permission(root)
+        for dirpath, dirnames, _filenames in os.walk(root):
+            for name in dirnames:
+                cls._relax_permission(Path(dirpath) / name)
+
     def remove(self, *, force: bool = False) -> None:
         """Delete the sandbox directory."""
         if not getattr(shutil.rmtree, "avoids_symlink_attacks", False):
@@ -566,6 +596,7 @@ class SandboxDirs:
                     raise RuntimeError(
                         "Sandbox container metadata is not empty. Use force=True to remove."
                     )
+            self._relax_tree_permissions(self._sandbox_dir)
             shutil.rmtree(self._sandbox_dir)
 
     # ------------------------------------------------------------------
