@@ -1,0 +1,95 @@
+FROM tiz-worker
+
+USER root
+
+# Godot 4, GDScript flavour (C# projects need the separate mono build).
+#
+# Typical headless workflow:
+#   godot --headless --import
+#   godot --headless --export-release "Linux" build/game.x86_64
+#
+# Export templates for Linux, Windows, macOS and the web are pre-installed,
+# so projects can be exported for all of them. Android/iOS would also need
+# an SDK/Xcode and are not included. Internal builds of Godot itself are
+# possible too (scons + build-essential are installed). xvfb-run can be used
+# to smoke test exported binaries without a display or a GPU.
+#
+# gdlint/gdformat (gdtoolkit) are installed for GDScript linting and
+# formatting. Godot is the GDScript build: C# projects need the mono build.
+ENV GODOT_VERSION=4.8
+ENV GODOT_RELEASE_TYPE=stable
+ENV GODOT_BASE_URL=https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}-${GODOT_RELEASE_TYPE}
+ENV GODOT_TEMPLATES_DIR=/home/ubuntu/.local/share/godot/export_templates/${GODOT_VERSION}.${GODOT_RELEASE_TYPE}
+
+# Everything downloaded below is pinned and verified against these digests;
+# the build fails when one is missing or does not match.
+# GODOT_SHA512_*: from ${GODOT_BASE_URL}/SHA256-SUMS.txt (that file ships
+#                 sha512 digests despite its name)
+# GODOT_TEMPLATES_SHA512: from the same file
+ENV GODOT_SHA512_amd64=3b56f9fe8f0ea24c9af9ed820d6f7897664aef4aa0fba5fa8cfc2ed6022782bba1a7a1ca69b940e680b0e942b3e154c651db1609c9eb9c96f31f2fad8352193b
+ENV GODOT_SHA512_arm64=c137be7214ece88592209cb92d9b6e23c841941a2ddd919469232cff6acd284d9122cdec958bc791277da62b0520d828c370894601cbffc087054bcfa90a289c
+ENV GODOT_TEMPLATES_SHA512=1a9f118018565249d83751c9278940b08c1c00bf5c02951a55741a122cefed497fe7178832ec3818b3887f7adab03b0e4f07b0526080325292d2a08679f7e307
+
+ENV GDTOOLKIT_VERSION=4.8.0
+
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y \
+        build-essential scons cmake ninja-build pkg-config ccache \
+        unzip zip xz-utils bzip2 \
+        libgl1 libglu1-mesa libegl1 mesa-vulkan-drivers libgl1-mesa-dri \
+        libvulkan1 vulkan-tools \
+        libx11-6 libxext6 libxrender1 libxcursor1 libxinerama1 libxrandr2 \
+        libxi6 libxkbcommon0 libudev1 \
+        libasound2t64 libpulse0 libfontconfig1 libfreetype6 libcups2t64 \
+        xvfb xauth fonts-dejavu-core \
+        python3-pip python3-pil \
+        python3-lark python3-yaml python3-docopt-ng \
+        python3-setuptools python3-wheel python3-poetry-core && \
+    pip install --break-system-packages --no-deps gdtoolkit && \
+    echo "tiz-worker-godot" > /etc/debian_chroot
+
+RUN arch="$(dpkg --print-architecture)" && \
+    case "$arch" in \
+        amd64) godot_arch=x86_64 ;; \
+        arm64) godot_arch=arm64 ;; \
+        *) echo "unsupported architecture: $arch" >&2; exit 1 ;; \
+    esac && \
+    case "$arch" in \
+        amd64) expected_sha512="$GODOT_SHA512_amd64" ;; \
+        arm64) expected_sha512="$GODOT_SHA512_arm64" ;; \
+    esac && \
+    if [ -z "$expected_sha512" ]; then \
+        echo "GODOT_SHA512_${arch} is not set; fill it in the Containerfile" >&2; exit 1; \
+    fi && \
+    curl -fsSL "${GODOT_BASE_URL}/Godot_v${GODOT_VERSION}-${GODOT_RELEASE_TYPE}_linux.${godot_arch}.zip" \
+        -o /tmp/godot.zip && \
+    echo "${expected_sha512}  /tmp/godot.zip" | sha512sum -c - && \
+    mkdir -p /opt/godot/bin && \
+    unzip -q /tmp/godot.zip -d /tmp/godot-extract && \
+    mv "/tmp/godot-extract/Godot_v${GODOT_VERSION}-${GODOT_RELEASE_TYPE}_linux.${godot_arch}" \
+        /opt/godot/bin/godot && \
+    chmod 755 /opt/godot/bin/godot && \
+    ln -sf /opt/godot/bin/godot /usr/local/bin/godot && \
+    rm -rf /tmp/godot.zip /tmp/godot-extract
+
+USER ubuntu
+
+RUN if [ -z "${GODOT_TEMPLATES_SHA512}" ]; then \
+        echo "GODOT_TEMPLATES_SHA512 is not set; fill it in the Containerfile" >&2; \
+        exit 1; \
+    fi && \
+    mkdir -p "${GODOT_TEMPLATES_DIR}" /tmp/templates-extract && \
+    curl -fsSL "${GODOT_BASE_URL}/Godot_v${GODOT_VERSION}-${GODOT_RELEASE_TYPE}_export_templates.tpz" \
+        -o /tmp/templates.tpz && \
+    echo "${GODOT_TEMPLATES_SHA512}  /tmp/templates.tpz" | sha512sum -c - && \
+    unzip -q /tmp/templates.tpz -d /tmp/templates-extract && \
+    cd /tmp/templates-extract/templates && \
+    for f in linux_* windows_*x86_64*.exe macos.zip web_*.zip version.txt; do \
+        if [ -e "$f" ]; then cp "$f" "${GODOT_TEMPLATES_DIR}/"; fi; \
+    done && \
+    cd / && rm -rf /tmp/templates.tpz /tmp/templates-extract && \
+    ls -l "${GODOT_TEMPLATES_DIR}"
+
+RUN XDG_CONFIG_HOME=/tmp/godot-check XDG_DATA_HOME=/tmp/godot-check \
+        godot --version && \
+    rm -rf /tmp/godot-check

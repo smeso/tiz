@@ -171,13 +171,13 @@ Features, in no particular order:
 
 * **Multiple worker images**: Ships Containerfiles for general
   purpose (tiz-worker), Python dev (tiz-worker-py), C/C++ dev
-  (tiz-worker-cpp), Go dev (tiz-worker-go), Linux kernel dev
-  (tiz-worker-kernel), Rust dev (tiz-worker-rust), ESP32 dev
-  (tiz-worker-esp32-6.0), reverse engineering (tiz-worker-re), and full
-  Tiz development (tiz-worker-tizdev). It's easy to create your own
-  customizations. Containers are built on the fly when needed.
-  Or just let the LLM *manually* install dependencies at run time using the
-  PM tools.
+  (tiz-worker-cpp), Go dev (tiz-worker-go), Godot 4 dev
+  (tiz-worker-godot), Linux kernel dev (tiz-worker-kernel), Rust dev
+  (tiz-worker-rust), ESP32 dev (tiz-worker-esp32-6.0), reverse engineering
+  (tiz-worker-re), and full Tiz development (tiz-worker-tizdev). It's easy
+  to create your own customizations. Containers are built on the fly when
+  needed. Or just let the LLM *manually* install dependencies at run time
+  using the PM tools.
 
 * **Usage tracking**: Tracks token usage and API credits for inference
   engines that support it (e.g. OpenRouter). Usage is accumulated across
